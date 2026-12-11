@@ -272,7 +272,7 @@ def direccion_de_meta(app_id: str, secreto: str, abrir) -> tuple[str, str, str]:
                 url = suscripcion["callback_url"]
                 try:
                     partes = urllib.parse.urlsplit(url)
-                    if partes.hostname and not partes.username and (partes.port or 443):
+                    if partes.hostname and partes.username is None and partes.port != 0:
                         return url, "", ""
                 except ValueError:
                     pass
@@ -374,7 +374,7 @@ def _iso(momento: datetime) -> str:
 def estado_inicial() -> dict:
     return {"estado": "desconocido", "desde": "", "fallos": 0, "primer_fallo": "", "causa": "", "ultimo_correo": "",
             "recordatorios": 0, "pausa_bot": "", "aviso_bot": "", "contexto": "", "ntfy_ultimo": "",
-            "sin_comprobar": "", "aviso_sin_comprobar": "", "aplazado": "", "pendiente": {},
+            "sin_comprobar": "", "aviso_sin_comprobar": "", "aplazado": "", "ultimo_boton": "", "pendiente": {},
             "dias": {}, "ultima_muestra": "", "categoria": "", "informe": "", "lentos": 0,
             "aviso_lento": 0, "ultimo_programado": "", "aviso_frecuencia": 0, "historial": []}
 
@@ -392,6 +392,7 @@ def aplicar_eventos(estado: dict, eventos: list) -> dict:
     """Eventos del bot en el orden en que llegaron: pausa (apagado intencionado o «Ya lo sé»), arranque (con la
     causa de la caída) y caida_avisada (el bot ya avisó de su propia caída). Solo cambia campos de control."""
     nuevo = dict(estado)
+    ultimo_boton = _fecha(estado.get("ultimo_boton"))
     for evento in eventos:
         tipo, momento = evento.get("tipo"), _fecha(evento.get("cuando"))
         if not momento:
@@ -400,13 +401,15 @@ def aplicar_eventos(estado: dict, eventos: list) -> dict:
             # «Ya lo sé» de un aviso de caída que ya terminó: no debe silenciar la siguiente.
             if evento.get("origen") == "boton":
                 if (nuevo.get("estado") != "abajo" or not nuevo.get("desde")
-                        or evento.get("incidente") != nuevo["desde"]):
+                        or evento.get("incidente") != nuevo["desde"]
+                        or (ultimo_boton and momento <= ultimo_boton)):
                     continue
                 minutos = evento.get("minutos", 0)
+                if type(minutos) is not int or minutos not in (0, 30, 120):
+                    continue
+                nuevo["ultimo_boton"] = _iso(momento)
                 if minutos in (30, 120):
                     nuevo["aplazado"] = _iso(momento + timedelta(minutes=minutos))
-                    continue
-                if minutos != 0:
                     continue
             nuevo["pausa_bot"] = _iso(momento)
         elif tipo == "arranque":
@@ -503,6 +506,7 @@ def decidir(anterior: dict, resultado: dict | None, ahora: datetime, ultima: dat
                 correo = {"tipo": "caida", "desde": primero, "duracion": ahora - primero, **resultado}
     if nuevo["estado"] != "abajo":
         nuevo["aplazado"] = ""
+        nuevo["ultimo_boton"] = ""
     return nuevo, correo
 
 
@@ -747,7 +751,7 @@ def leer_eventos(entorno: dict, desde_id: str, abrir) -> tuple[list, str, str | 
             recibido = datetime.fromtimestamp(mensaje["time"], timezone.utc) if isinstance(mensaje.get("time"), (int, float)) else None
         except (OverflowError, OSError, ValueError):
             recibido = None
-        momento = momento_del_evento(evento.get("cuando"), recibido)
+        momento = recibido if evento.get("origen") == "boton" else momento_del_evento(evento.get("cuando"), recibido)
         if not momento:
             continue
         causa = " ".join(str(evento.get("causa") or "").split())[:CONTROL_MAXIMO]
@@ -793,11 +797,9 @@ def leer_estado(ruta: str) -> dict:
 def guardar_estado(ruta: str, estado: dict) -> None:
     """Solo los campos conocidos y nunca los privados: el archivo se publica en el repositorio."""
     publico = {campo: estado.get(campo, valor) for campo, valor in estado_inicial().items() if campo not in CAMPOS_PRIVADOS}
-    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(ruta)), delete=False,
-                                     mode="w", encoding="utf-8", newline="\n") as archivo:
-        temporal = archivo.name
+    descriptor, temporal = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ruta)))
     try:
-        with open(temporal, "w", encoding="utf-8", newline="\n") as archivo:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as archivo:
             json.dump(publico, archivo, ensure_ascii=False, indent=1, sort_keys=True)
             archivo.write("\n")
             archivo.flush()

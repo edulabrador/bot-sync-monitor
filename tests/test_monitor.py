@@ -863,6 +863,17 @@ class TestFiabilidad(Base):
             self.assertEqual(len(e.asuntos()), 2)
             self.assertEqual(e.estado["aplazado"], "")
 
+    def test_relectura_de_arranque_no_repite_el_aplazamiento(self):
+        e = Escenario(self)
+        e.red.salud = TimeoutError()
+        e.correr(T0)
+        e.red.evento({"tipo": "arranque", "causa": "reinicio"}, T0 + 5 * MIN)
+        e.red.evento(e.red.pushes[0]["actions"][1]["body"], T0 + 6 * MIN)
+        for minuto in (10, 36, 40, 45):
+            e.correr(T0 + minuto * MIN)
+        self.assertEqual(len(e.asuntos()), 2)
+        self.assertEqual(e.estado["aplazado"], "")
+
     def test_reintenta_solo_push(self):
         e = Escenario(self)
         e.red.salud = TimeoutError()

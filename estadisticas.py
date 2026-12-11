@@ -102,7 +102,9 @@ def panel(e, local, nivel):
     hoy = local.date()
     a, b = [resumen(e["dias"], hoy - timedelta(days=n-1), hoy) for n in (7, 30)]
     lineas = ["# Estado del bot", "", f'**{e["categoria"].capitalize()}** · {local:%d/%m/%Y %H:%M} (Madrid)',
-              "", "## Diagnóstico", "", f'Último estado confirmado: {e["estado"]}. Latencia: {nivel}.',
+              "", "[Ver diagnóstico](#diagnóstico) · [Ver historial](#historial)", "",
+              "## Diagnóstico", "", f'Último estado confirmado: {e["estado"]}. Latencia: {nivel}.',
+              f'Causa registrada: {e["causa"] or "ninguna"}.',
               "Frecuencia irregular." if e["aviso_frecuencia"] else "Sin alerta de frecuencia.",
               "", "| Indicador | 7 días | 30 días |", "|:--|--:|--:|"]
     lineas.extend(f"| {k} | {v} | {w} |" for (k, v), (_, w) in zip(a, b))
