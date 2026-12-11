@@ -70,6 +70,15 @@ class TestWorkflowSh(unittest.TestCase):
         self.assertEqual(archivos, ["estado.json"])  # solo el estado: nada del código
         self.assertEqual(self.git("log", "-1", "--format=%an", "estado", cwd=self.remoto).stdout.strip(), "github-actions[bot]")
 
+    def test_panel_y_estado_en_el_mismo_commit(self):
+        archivo, panel = self.dir / "estado.json", self.dir / "PANEL.md"
+        archivo.write_text("{}")
+        panel.write_text("# Estado")
+        self.assertEqual(self.script("guardar", str(archivo), str(panel)).returncode, 0)
+        self.assertEqual(self.git("show", "estado:PANEL.md", cwd=self.remoto).stdout, "# Estado")
+        self.assertEqual(self.estado_remoto(), {})
+        self.assertEqual(self.commits_de_estado(), 1)
+
     def test_ciclo_completo_y_sin_commits_vacios(self):
         archivo = self.dir / "estado.json"
         self.script("traer", str(archivo))

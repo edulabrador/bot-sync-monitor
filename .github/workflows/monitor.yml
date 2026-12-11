@@ -2,7 +2,7 @@ name: Bot sync monitor
 
 on:
   schedule:
-    - cron: "23 * * * *"        # respaldo horario; Cloud Scheduler mantiene las comprobaciones cada 5 min
+    - cron: "3,18,33,48 * * * *"  # respaldo cada cuarto de hora
   workflow_dispatch:          # botón «Run workflow», Cloud Scheduler o «gh workflow run monitor.yml»
 
 permissions:
@@ -51,7 +51,14 @@ jobs:
           HORAS_SILENCIO: ${{ vars.HORAS_SILENCIO }}
           CONFIRMAR: ${{ vars.CONFIRMAR }}
           ULTIMA_EJECUCION: ${{ steps.traer.outputs.anterior }}
-        run: python3 monitor.py --estado "$RUNNER_TEMP/estado.json"
+          PANEL_RUTA: ${{ runner.temp }}/PANEL.md
+          INTERVALO_MIN: ${{ vars.INTERVALO_MIN }}
+          LENTO_MS: ${{ vars.LENTO_MS }}
+          DEGRADADO_MS: ${{ vars.DEGRADADO_MS }}
+          INFORME_SEMANAL: ${{ vars.INFORME_SEMANAL || '1' }}
+        run: |
+          python3 monitor.py --estado "$RUNNER_TEMP/estado.json"
+          cat "$RUNNER_TEMP/PANEL.md" >> "$GITHUB_STEP_SUMMARY"
 
       # Solo hay commit si el estado cambia. Se guarda aunque la comprobación termine en error (p. ej., el correo
       # no sale): así no se repiten los avisos que sí llegaron. Si no se pudo traer, no se toca nada.
@@ -59,7 +66,10 @@ jobs:
         if: always() && steps.traer.outcome == 'success'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: bash scripts/workflow.sh guardar "$RUNNER_TEMP/estado.json"
+        run: |
+          if test -s "$RUNNER_TEMP/PANEL.md"; then
+            bash scripts/workflow.sh guardar "$RUNNER_TEMP/estado.json" "$RUNNER_TEMP/PANEL.md"
+          fi
 
       # Un commit en main si lleva 25 días sin ninguno: GitHub apaga el cron tras 60 días sin actividad.
       - name: Latido

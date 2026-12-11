@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Pasos del workflow que no son la comprobación en sí. El estado se guarda en la rama «estado» (solo el archivo
-# estado.json), así el historial de main no se llena de «Actualiza estado» y tus pushes nunca chocan con él.
+# El estado y el panel se publican juntos en la rama «estado».
 #
 #   scripts/workflow.sh traer <archivo>     copia el estado de la rama al archivo ({} si la rama aún no existe)
 #   scripts/workflow.sh guardar <archivo>   commit en la rama solo si el estado cambió (nunca pisa otro cambio)
@@ -50,14 +49,19 @@ traer() {
 }
 
 guardar() {
-  local archivo="$1" padre blob arbol commit intento
+  local archivo="$1" panel="${2:-}" padre blob arbol commit intento
   padre=$(git rev-parse -q --verify "refs/remotes/$remoto/$rama^{commit}" || true)
-  if [ -n "$padre" ] && git show "$padre:estado.json" 2>/dev/null | cmp -s - "$archivo"; then
+  blob=$(git hash-object -w "$archivo")
+  arbol=$({
+    printf '100644 blob %s\testado.json\n' "$blob"
+    if [ -n "$panel" ]; then
+      printf '100644 blob %s\tPANEL.md\n' "$(git hash-object -w "$panel")"
+    fi
+  } | git mktree)
+  if [ -n "$padre" ] && [ "$(git rev-parse "$padre^{tree}")" = "$arbol" ]; then
     echo "Estado sin cambios."
     return 0
   fi
-  blob=$(git hash-object -w "$archivo")
-  arbol=$(printf '100644 blob %s\testado.json\n' "$blob" | git mktree)
   if [ -n "$padre" ]; then
     commit=$(git_autor commit-tree "$arbol" -p "$padre" -m "Actualiza estado")
   else
@@ -135,7 +139,7 @@ orden="${1:-}"
 case "$orden" in
   traer|guardar)
     [ -n "${2:-}" ] || { echo "Uso: $0 $orden <archivo>" >&2; exit 2; }
-    "$orden" "$2" ;;
+    "$orden" "$2" "${3:-}" ;;
   anterior|latido|vigilante)
     "$orden" ;;
   *)

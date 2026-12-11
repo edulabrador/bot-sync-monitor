@@ -23,6 +23,9 @@ Sale con código 1 si no puede hacer su trabajo (falta configuración o el corre
 al dueño del repositorio de que la ejecución ha fallado.
 """
 import argparse
+import hmac
+import tempfile
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import http.client
 import json
 import os
@@ -112,7 +115,15 @@ def _ultimo_domingo(anio: int, mes: int) -> datetime:
     return dia - timedelta(days=(dia.weekday() + 1) % 7)
 
 
+try:
+    MADRID = ZoneInfo("Europe/Madrid")
+except ZoneInfoNotFoundError:  # Windows sin base IANA
+    MADRID = None
+
+
 def madrid(momento: datetime) -> datetime:
+    if MADRID:
+        return momento.astimezone(MADRID)
     momento = momento.astimezone(timezone.utc)
     verano = _ultimo_domingo(momento.year, 3) <= momento < _ultimo_domingo(momento.year, 10)
     return momento.astimezone(timezone(timedelta(hours=2 if verano else 1)))
@@ -120,8 +131,12 @@ def madrid(momento: datetime) -> datetime:
 
 def desde_madrid(local: datetime) -> datetime:
     """Una hora de Madrid sin zona horaria, en UTC."""
-    desfase = madrid(local.replace(tzinfo=timezone.utc)).utcoffset()
-    return (local.replace(tzinfo=None) - desfase).replace(tzinfo=timezone.utc)
+    if MADRID:
+        return local.replace(tzinfo=MADRID, fold=0).astimezone(timezone.utc)
+    # Primera aparición en octubre. En marzo 02:xx se desplaza a 03:xx.
+    inicio = _ultimo_domingo(local.year, 3).replace(tzinfo=None, hour=3)
+    fin = _ultimo_domingo(local.year, 10).replace(tzinfo=None, hour=3)
+    return (local - timedelta(hours=2 if inicio <= local < fin else 1)).replace(tzinfo=timezone.utc)
 
 
 def hora(momento: datetime) -> str:
@@ -241,39 +256,73 @@ def direccion_de_meta(app_id: str, secreto: str, abrir) -> tuple[str, str, str]:
             datos = _objeto(json.loads(respuesta.read(200000))).get("data")
     except ERRORES_DE_RED as error:
         return "", "meta", _tipo(error)  # el tipo basta: el mensaje podría llevar la consulta con la credencial
-    validas = [s for s in map(_objeto, datos if isinstance(datos, list) else [])
+    if not isinstance(datos, list) or any(
+        not isinstance(s, dict) or type(s.get("active")) is not bool or
+        (s["active"] and (not isinstance(s.get("fields"), list) or
+                          not isinstance(s.get("callback_url"), str) or
+                          any(not isinstance(c, str) and not isinstance(_objeto(c).get("name"), str)
+                              for c in s["fields"]))) for s in datos
+    ):
+        return "", "meta", "respuesta incompleta"
+    validas = [s for s in datos
                if s.get("active") and str(s.get("callback_url") or "").startswith("https://") and _pide_mensajes(s)]
     for producto in ("whatsapp_business_account", None):
         for suscripcion in validas:
             if suscripcion.get("object") == producto:
-                return str(suscripcion["callback_url"]), "", ""
+                url = suscripcion["callback_url"]
+                try:
+                    partes = urllib.parse.urlsplit(url)
+                    if partes.hostname and partes.username is None and partes.port != 0:
+                        return url, "", ""
+                except ValueError:
+                    pass
+                return "", "meta", "dirección inválida"
     return "", "sin_suscripcion", "ninguna suscripción de WhatsApp activa con el campo messages"
 
 
 def url_de_salud(callback: str) -> str:
     partes = urllib.parse.urlsplit(callback)
-    ruta = partes.path[: -len("/whatsapp")] if partes.path.endswith("/whatsapp") else partes.path.rstrip("/")
+    ruta = partes.path.rstrip("/").removesuffix("/whatsapp")
     return urllib.parse.urlunsplit((partes.scheme, partes.netloc, ruta + "/salud", "", ""))
 
 
-def comprobar_salud(url: str, abrir, dormir=time.sleep, intentos: int = INTENTOS) -> tuple[str, str]:
+def comprobar_salud(url: str, abrir, dormir=time.sleep, intentos: int = INTENTOS,
+                    metricas=None, secreto="") -> tuple[str, str]:
     """('ok' | 'sin_worker' | 'no_responde', detalle). Reintentos solo para confirmar una caída nueva."""
     resultado = ("no_responde", "")
     for intento in range(intentos):
         if intento:
             dormir(ESPERA_ENTRE_INTENTOS)
         try:
-            with abrir(urllib.request.Request(url, headers={"User-Agent": "bot-sync-monitor"}), timeout=TIEMPO_MAXIMO) as respuesta:
+            headers = {"User-Agent": "bot-sync-monitor"}
+            if secreto:
+                fecha = int(time.time())
+                firma = hmac.digest(secreto.encode(), f"monitor-salud-v1:{fecha}".encode(), "sha256").hex()
+                headers["X-Monitor-Salud"] = f"{fecha}:{firma}"
+            inicio = time.monotonic()
+            with abrir(urllib.request.Request(url, headers=headers), timeout=TIEMPO_MAXIMO) as respuesta:
                 cuerpo = _objeto(json.loads(respuesta.read(2000) or b"{}"))
                 if respuesta.status == 200 and cuerpo.get("estado") == "ok":
+                    ciclo = cuerpo.get("segundos_desde_ciclo")
+                    if cuerpo.get("worker") is False or (type(ciclo) is int and ciclo > 600):
+                        resultado = ("sin_worker", "trabajador detenido")
+                        continue
+                    if metricas is not None:
+                        metricas["ms"] = round((time.monotonic() - inicio) * 1000)
+                        for k in ("cola_pendiente", "tiempo_activo_segundos", "segundos_desde_ciclo"):
+                            if type(cuerpo.get(k)) is int and 0 <= cuerpo[k] < 10**10:
+                                metricas[k] = cuerpo[k]
                     return "ok", ""
                 resultado = ("no_responde", f"HTTP {respuesta.status}")
         except urllib.error.HTTPError as error:
             try:
-                estado = _objeto(json.loads(error.read(2000) or b"{}")).get("estado")
+                cuerpo = _objeto(json.loads(error.read(2000) or b"{}"))
+                estado = cuerpo.get("estado")
             except (ValueError, OSError, http.client.HTTPException):
                 estado = ""
             resultado = ("sin_worker", "HTTP 503 «sin worker»") if estado == "sin worker" else ("no_responde", _tipo(error))
+            if estado == "sin worker" and cuerpo.get("detalle") in ("mantenimiento detenido", "atención detenida", "ciclo colgado"):
+                resultado = ("sin_worker", cuerpo["detalle"])
         except ERRORES_DE_RED as error:
             resultado = ("no_responde", _tipo(error))
     return resultado
@@ -285,8 +334,9 @@ def comprobar(entorno: dict, abrir, dormir=time.sleep, intentos: int = INTENTOS)
     if not callback:
         return {"ok": False, "causa": causa, "detalle": detalle, "dominio": ""}
     dominio = enmascarar(callback)
-    estado, detalle = comprobar_salud(url_de_salud(callback), abrir, dormir, intentos)
-    return {"ok": estado == "ok", "causa": "" if estado == "ok" else estado, "detalle": detalle, "dominio": dominio}
+    metricas = {}
+    estado, detalle = comprobar_salud(url_de_salud(callback), abrir, dormir, intentos, metricas, entorno["WHATSAPP_APP_SECRET"])
+    return {"ok": estado == "ok", "causa": "" if estado == "ok" else estado, "detalle": detalle, "dominio": dominio, **metricas}
 
 
 def ejecucion_anterior(respuesta, actual: str = "") -> str:
@@ -324,7 +374,9 @@ def _iso(momento: datetime) -> str:
 def estado_inicial() -> dict:
     return {"estado": "desconocido", "desde": "", "fallos": 0, "primer_fallo": "", "causa": "", "ultimo_correo": "",
             "recordatorios": 0, "pausa_bot": "", "aviso_bot": "", "contexto": "", "ntfy_ultimo": "",
-            "sin_comprobar": "", "aviso_sin_comprobar": ""}
+            "sin_comprobar": "", "aviso_sin_comprobar": "", "aplazado": "", "ultimo_boton": "", "pendiente": {},
+            "dias": {}, "ultima_muestra": "", "categoria": "", "informe": "", "lentos": 0,
+            "aviso_lento": 0, "ultimo_programado": "", "aviso_frecuencia": 0, "historial": []}
 
 
 def momento_del_evento(cuando_texto, recibido: datetime | None) -> datetime | None:
@@ -340,14 +392,25 @@ def aplicar_eventos(estado: dict, eventos: list) -> dict:
     """Eventos del bot en el orden en que llegaron: pausa (apagado intencionado o «Ya lo sé»), arranque (con la
     causa de la caída) y caida_avisada (el bot ya avisó de su propia caída). Solo cambia campos de control."""
     nuevo = dict(estado)
+    ultimo_boton = _fecha(estado.get("ultimo_boton"))
     for evento in eventos:
         tipo, momento = evento.get("tipo"), _fecha(evento.get("cuando"))
         if not momento:
             continue
         if tipo == "pausa":
             # «Ya lo sé» de un aviso de caída que ya terminó: no debe silenciar la siguiente.
-            if evento.get("origen") == "boton" and nuevo.get("estado") == "arriba":
-                continue
+            if evento.get("origen") == "boton":
+                if (nuevo.get("estado") != "abajo" or not nuevo.get("desde")
+                        or evento.get("incidente") != nuevo["desde"]
+                        or (ultimo_boton and momento <= ultimo_boton)):
+                    continue
+                minutos = evento.get("minutos", 0)
+                if type(minutos) is not int or minutos not in (0, 30, 120):
+                    continue
+                nuevo["ultimo_boton"] = _iso(momento)
+                if minutos in (30, 120):
+                    nuevo["aplazado"] = _iso(momento + timedelta(minutes=minutos))
+                    continue
             nuevo["pausa_bot"] = _iso(momento)
         elif tipo == "arranque":
             nuevo["pausa_bot"] = ""
@@ -424,7 +487,9 @@ def decidir(anterior: dict, resultado: dict | None, ahora: datetime, ultima: dat
     elif antes == "abajo":
         desde = _fecha(anterior.get("desde")) or ahora
         debidos = recordatorios_debidos(ahora - desde)
-        if debidos > int(anterior.get("recordatorios") or 0):
+        vencimiento = _fecha(nuevo["aplazado"])
+        if (ahora >= vencimiento if vencimiento else debidos > int(anterior.get("recordatorios") or 0)):
+            nuevo["aplazado"] = ""
             correo = {"tipo": "recordatorio", "desde": desde, "duracion": ahora - desde, "hueco": hueco, **resultado}
             nuevo.update(recordatorios=debidos, ultimo_correo=_iso(ahora))
         nuevo["causa"] = resultado["causa"]
@@ -439,6 +504,9 @@ def decidir(anterior: dict, resultado: dict | None, ahora: datetime, ultima: dat
                 _decir("El bot ya avisó de su caída: no se repite el aviso.")
             else:
                 correo = {"tipo": "caida", "desde": primero, "duracion": ahora - primero, **resultado}
+    if nuevo["estado"] != "abajo":
+        nuevo["aplazado"] = ""
+        nuevo["ultimo_boton"] = ""
     return nuevo, correo
 
 
@@ -614,7 +682,8 @@ def _tema(entorno: dict) -> str:
     return tema
 
 
-def avisar_movil(entorno: dict, titulo: str, texto: str, ahora: datetime, abrir, boton: bool = False) -> bool:
+def avisar_movil(entorno: dict, titulo: str, texto: str, ahora: datetime, abrir, boton: bool = False,
+                 incidente: str = "") -> bool:
     """Notificación push con ntfy.sh (gratis, sin cuenta), solo si existe el secreto NTFY_TEMA.
 
     El tema hace de contraseña: quien lo conozca puede leer los avisos, así que debe ser largo y aleatorio.
@@ -628,11 +697,13 @@ def avisar_movil(entorno: dict, titulo: str, texto: str, ahora: datetime, abrir,
              "priority": PRIORIDAD_PUSH}
     repositorio = entorno.get("GITHUB_REPOSITORY") or ""
     if re.fullmatch(REPOSITORIO, repositorio):
-        datos["click"] = f"https://github.com/{repositorio}/actions"
+        datos["click"] = f"https://github.com/{repositorio}/blob/estado/PANEL.md"
     if boton:
-        evento = json.dumps({"tipo": "pausa", "cuando": _iso(ahora), "origen": "boton"})
-        datos["actions"] = [{"action": "http", "label": "Ya lo sé", "url": f"https://ntfy.sh/{tema}-ctl",
-                             "method": "POST", "body": evento, "clear": True}]
+        datos["actions"] = []
+        for minutos, etiqueta in ((0, "Ya lo sé"), (30, "En 30 min"), (120, "Silenciar 2 h")):
+            evento = {"tipo": "pausa", "origen": "boton", "incidente": incidente, "minutos": minutos}
+            datos["actions"].append({"action": "http", "label": etiqueta, "url": f"https://ntfy.sh/{tema}-ctl",
+                                     "method": "POST", "body": json.dumps(evento), "clear": True})
     try:
         with abrir(urllib.request.Request("https://ntfy.sh/", data=json.dumps(datos).encode(), method="POST",
                                           headers={"Content-Type": "application/json"}), timeout=15) as respuesta:
@@ -680,11 +751,12 @@ def leer_eventos(entorno: dict, desde_id: str, abrir) -> tuple[list, str, str | 
             recibido = datetime.fromtimestamp(mensaje["time"], timezone.utc) if isinstance(mensaje.get("time"), (int, float)) else None
         except (OverflowError, OSError, ValueError):
             recibido = None
-        momento = momento_del_evento(evento.get("cuando"), recibido)
+        momento = recibido if evento.get("origen") == "boton" else momento_del_evento(evento.get("cuando"), recibido)
         if not momento:
             continue
         causa = " ".join(str(evento.get("causa") or "").split())[:CONTROL_MAXIMO]
         eventos.append({"tipo": evento["tipo"], "cuando": _iso(momento), "causa": causa,
+                        "incidente": evento.get("incidente"), "minutos": evento.get("minutos", 0),
                         "origen": str(evento.get("origen") or "")[:20]})
         if evento["tipo"] == "arranque":
             reanudar = previo if causa else None
@@ -697,17 +769,149 @@ def leer_estado(ruta: str) -> dict:
     try:
         with open(ruta, encoding="utf-8") as archivo:
             datos = json.load(archivo)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return estado_inicial()
-    return {**estado_inicial(), **_objeto(datos), "contexto": ""}
+    base = estado_inicial()
+    if not isinstance(datos, dict) or (datos and datos.get("estado") not in
+                                       ("arriba", "abajo", "apagado", "desconocido", "pausa")):
+        raise ValueError("Estado no reconocido")
+    for campo, defecto in base.items():
+        if campo == "contexto" or campo not in datos:
+            continue
+        valor = datos[campo]
+        if type(valor) != type(defecto) or (type(valor) is int and valor < 0):
+            raise ValueError("Tipo de estado incorrecto")
+        if isinstance(valor, str) and valor and campo not in ("estado", "causa", "ntfy_ultimo", "categoria", "informe"):
+            if not _fecha(valor):
+                raise ValueError("Fecha de estado incorrecta")
+        base[campo] = valor
+    if base["estado"] in ("abajo", "apagado") and not base["desde"]:
+        raise ValueError("Incidencia sin fecha")
+    if base["causa"] and base["causa"] not in causas(""):
+        raise ValueError("Causa desconocida")
+    from estadisticas import validar
+    validar(base)
+    return base
 
 
 def guardar_estado(ruta: str, estado: dict) -> None:
     """Solo los campos conocidos y nunca los privados: el archivo se publica en el repositorio."""
     publico = {campo: estado.get(campo, valor) for campo, valor in estado_inicial().items() if campo not in CAMPOS_PRIVADOS}
-    with open(ruta, "w", encoding="utf-8", newline="\n") as archivo:
-        json.dump(publico, archivo, ensure_ascii=False, indent=1, sort_keys=True)
-        archivo.write("\n")
+    descriptor, temporal = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ruta)))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as archivo:
+            json.dump(publico, archivo, ensure_ascii=False, indent=1, sort_keys=True)
+            archivo.write("\n")
+            archivo.flush()
+            os.fsync(archivo.fileno())
+        os.replace(temporal, ruta)
+    finally:
+        if os.path.exists(temporal):
+            os.unlink(temporal)
+
+
+def entregar(anterior, nuevo, correo, entorno, ahora, abrir, smtp, silencio):
+    """Solo reintenta canales pendientes. Una transición nueva sustituye al aviso obsoleto."""
+    pendiente = anterior["pendiente"]
+    if correo:
+        cuando_aviso = ahora
+        email = True
+        push = bool(_tema(entorno)) and suena(correo["tipo"], correo.get("intencionado", False), ahora, silencio)
+    elif pendiente:
+        if (nuevo["estado"] == "pausa" or
+                (pendiente["tipo"] in ("caida", "recordatorio") and
+                 (nuevo["estado"] != "abajo" or nuevo["aplazado"])) or
+                (pendiente["tipo"] == "sin_comprobar" and not nuevo["sin_comprobar"])):
+            nuevo["pendiente"] = {}
+            return 0
+        desde = _fecha(pendiente["desde"])
+        cuando_aviso = _fecha(pendiente["cuando"])
+        correo = {**pendiente, "desde": desde, "duracion": cuando_aviso - desde}
+        email, push = pendiente["correo"], pendiente["push"]
+        push = push and bool(_tema(entorno)) and suena(correo["tipo"], correo["intencionado"], ahora, silencio)
+    else:
+        return 0
+    aviso = redactar(correo, cuando_aviso, entorno, silencio)
+    if email:
+        hilo = hilo_del_incidente(entorno, correo["desde"])
+        try:
+            enviar(entorno, mensaje_de_correo(entorno, aviso, ahora, hilo,
+                   raiz=correo["tipo"] in ("caida", "sin_comprobar")), smtp)
+            email = False
+            _decir(f"Correo enviado: {aviso['asunto']}")
+        except Exception as error:
+            _decir(f"El correo NO ha salido ({type(error).__name__}).")
+    if push:
+        push = not avisar_movil(entorno, aviso["push_titulo"], aviso["push_texto"], ahora, abrir,
+                               aviso["push_boton"], _iso(correo["desde"]))
+    nuevo["pendiente"] = {}
+    if email or push:
+        nuevo["pendiente"] = dict(tipo=correo["tipo"], desde=_iso(correo["desde"]), cuando=_iso(cuando_aviso),
+                                  causa=correo["causa"], intencionado=correo.get("intencionado", False),
+                                  correo=email, push=push)
+        _decir("Se reintentará solo el canal pendiente mientras siga vigente.")
+        return 1
+    return 0
+
+
+def telemetria(e, anterior, resultado, ahora, entorno, smtp, previa):
+    from estadisticas import panel, registrar, resumen
+    local = madrid(ahora)
+    hoy = local.date()
+    intervalo = _entero(entorno.get("INTERVALO_MIN"), 5, 1, 120)
+    registrar(e, anterior, resultado, ahora.replace(microsecond=0), madrid, intervalo)
+    codigo = 0
+
+    def informar(titulo, filas, accion):
+        nonlocal codigo
+        texto, html = correo_html("info", titulo, filas, accion, marca=entorno.get("NOMBRE_BOT") or NOMBRE_POR_DEFECTO)
+        try:
+            aviso = dict(asunto="🔵 " + titulo, texto=texto, html=html)
+            enviar(entorno, mensaje_de_correo(entorno, aviso, ahora), smtp)
+            return True
+        except Exception as error:
+            _decir(f"Informe pendiente ({type(error).__name__}).")
+            codigo = 1
+            return False
+
+    ms = (resultado or {}).get("ms")
+    lento = _entero(entorno.get("LENTO_MS"), 1000, 1, 9999)
+    grave = _entero(entorno.get("DEGRADADO_MS"), 3000, lento + 1, 10000)
+    nivel = "sin muestra" if ms is None else "degradada" if ms >= grave else "lenta" if ms >= lento else "normal"
+    if ms is None or ms < grave:
+        e["lentos"] = e["aviso_lento"] = 0
+    else:
+        e["lentos"] += 1
+        if e["lentos"] >= 3 and not e["aviso_lento"]:
+            filas = [("Respuesta de /salud", f"{ms} ms"), ("Muestras consecutivas", str(e["lentos"]))]
+            for k, etiqueta in (("cola_pendiente", "En cola"), ("tiempo_activo_segundos", "Actividad en segundos"),
+                                ("segundos_desde_ciclo", "Segundos desde el último ciclo")):
+                if k in resultado:
+                    filas.append((etiqueta, str(resultado[k])))
+            if informar("El bot responde con lentitud", filas, "Revisa la conexión, el túnel y la cola del bot."):
+                e["aviso_lento"] = 1
+
+    if not previa and entorno.get("GITHUB_EVENT_NAME") in ("schedule", "workflow_dispatch"):
+        ultimo = _fecha(e["ultimo_programado"]) or _fecha(entorno.get("ULTIMA_EJECUCION")) or ahora
+        if ahora - ultimo >= timedelta(minutes=4 * intervalo):
+            if not e["aviso_frecuencia"] and informar("Comprobaciones menos frecuentes de lo previsto",
+                    [("Última referencia", hora(ultimo)), ("Frecuencia prevista", f"{intervalo} min")],
+                    "Revisa Cloud Scheduler, el token y las ejecuciones de GitHub Actions."):
+                e["aviso_frecuencia"] = 1
+        elif entorno["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            e["aviso_frecuencia"] = 0
+        if entorno["GITHUB_EVENT_NAME"] == "workflow_dispatch" or not e["ultimo_programado"]:
+            e["ultimo_programado"] = _iso(ahora)
+
+    lunes = hoy - timedelta(days=hoy.weekday())
+    if (entorno.get("INFORME_SEMANAL") == "1" and e["informe"] != lunes.isoformat()
+            and (hoy > lunes or local.hour >= 9)):
+        inicio, fin = lunes - timedelta(days=7), lunes - timedelta(days=1)
+        if not any(inicio.isoformat() <= d <= fin.isoformat() for d in e["dias"]) or informar(
+                f"Informe semanal del bot · {inicio:%d/%m} a {fin:%d/%m}", resumen(e["dias"], inicio, fin),
+                "Consulta el panel para ver el historial. La disponibilidad excluye pausas y periodos sin datos."):
+            e["informe"] = lunes.isoformat()
+    return codigo, panel(e, local, nivel)
 
 
 def ronda(ruta: str, entorno: dict, ahora: datetime, abrir, dormir, smtp, silencio: tuple = SILENCIO,
@@ -740,32 +944,15 @@ def ronda(ruta: str, entorno: dict, ahora: datetime, abrir, dormir, smtp, silenc
     # La causa de un arranque se vuelve a leer de ntfy mientras el bot no responda (no se guarda en el estado).
     consumido = resultado is not None and resultado["ok"]
     nuevo["ntfy_ultimo"] = ultimo if reanudar is None or consumido else reanudar
-    codigo = 0
-    if correo:
-        aviso = redactar(correo, ahora, entorno, silencio)
-        hilo = hilo_del_incidente(entorno, correo["desde"])
-        try:
-            enviar(entorno, mensaje_de_correo(entorno, aviso, ahora, hilo, raiz=correo["tipo"] in ("caida", "sin_comprobar")), smtp)
-            correo_ok = True
-            _decir(f"Correo enviado: {aviso['asunto']}")
-        except Exception as error:  # noqa: BLE001 - el detalle del servidor podría repetir datos de acceso
-            correo_ok = False
-            _decir(f"El correo NO ha salido ({type(error).__name__}). Revisa los secretos SMTP_*.")
-        push_ok = False
-        if suena(correo["tipo"], correo.get("intencionado", False), ahora, silencio):
-            push_ok = avisar_movil(entorno, aviso["push_titulo"], aviso["push_texto"], ahora, abrir, aviso["push_boton"])
-        else:
-            _decir("Sin aviso en el móvil (horas de silencio, apagado avisado o aviso solo por correo).")
-        if not correo_ok:
-            codigo = 1
-            if push_ok:
-                _decir("El aviso ha llegado al móvil: no se repetirá.")
-            else:
-                _decir("Se reintentará en la próxima comprobación.")
-                nuevo = {**anterior, "ntfy_ultimo": nuevo["ntfy_ultimo"]}
+    codigo = entregar(anterior, nuevo, correo, entorno, ahora, abrir, smtp, silencio)
+    fallo, panel = telemetria(nuevo, anterior, resultado, ahora, entorno, smtp, previa)
+    codigo = max(codigo, fallo)
     _decir(f"Estado: {nuevo['estado']} · fallos seguidos: {nuevo['fallos']}" + (f" · causa: {nuevo['causa']}" if nuevo["causa"] else ""))
     guardar_estado(ruta, nuevo)
-    confirmar = 0 < int(nuevo.get("fallos") or 0) < FALLOS_PARA_AVISAR and codigo == 0
+    confirmar = 0 < int(nuevo.get("fallos") or 0) < FALLOS_PARA_AVISAR
+    if entorno.get("PANEL_RUTA"):
+        with open(entorno["PANEL_RUTA"], "w", encoding="utf-8", newline="\n") as salida:
+            salida.write(panel)
     return codigo, confirmar
 
 
@@ -816,7 +1003,11 @@ def main():
             respuesta = {}
         print(ejecucion_anterior(respuesta, entorno.get("GITHUB_RUN_ID", "")))
         return
-    sys.exit(ejecutar(argumentos.estado, entorno, confirmar=_entero(entorno.get("CONFIRMAR"), 120, 30, 240)))
+    try:
+        sys.exit(ejecutar(argumentos.estado, entorno, confirmar=_entero(entorno.get("CONFIRMAR"), 120, 30, 240)))
+    except (OSError, ValueError, TypeError, OverflowError) as error:
+        _decir(f"No se pudo validar o guardar el estado ({type(error).__name__}). Revisa la rama estado.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

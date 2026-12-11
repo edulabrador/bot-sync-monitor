@@ -13,7 +13,7 @@ apuntando a una dirección que ya no existe. Un bot no puede avisar de su propia
 
 - **GitHub Actions sin coste de cómputo:** runners estándar en un repositorio público. ntfy no necesita cuenta, Google Cloud
   Scheduler (opcional) incluye 3 tareas gratis al mes y healthchecks.io (opcional) tiene plan gratuito.
-- **Sin dependencias:** un script de Python (`monitor.py`, solo biblioteca estándar), un script de shell para
+- **Sin dependencias:** dos módulos de Python (`monitor.py` y `estadisticas.py`, solo biblioteca estándar), un script de shell para
   los pasos de git y un workflow.
 - **Sin datos tuyos en el código ni en el historial:** todo lo privado va en secretos cifrados de GitHub.
 - **Con tests:** `python -m unittest discover -s tests -v` (también corren solos en cada push).
@@ -168,7 +168,7 @@ Todas las notificaciones van con la misma prioridad y la hora delante, para que 
 
 El cron de GitHub no es fiable: en repositorios nuevos o poco activos puede saltarse la mayoría de las
 ejecuciones (en una prueba real hizo 2 de 66 en una noche, y unas 6 al día de las 144 programadas durante una
-semana). Se queda como respaldo horario (minuto 23) y **Google Cloud Scheduler** solicita ejecutar el monitor cada 5 minutos.
+semana). El respaldo se programa cada 15 minutos y **Google Cloud Scheduler** solicita ejecutar el monitor cada 5 minutos.
 GitHub puede retrasar o rechazar una ejecución: no es una garantía de puntualidad. La capa
 gratuita incluye 3 tareas al mes por cuenta de facturación y no gasta créditos; necesitas un proyecto de Google
 Cloud con facturación activada.
@@ -193,7 +193,7 @@ reintentos no lo detectan: la siguiente ejecución programada vuelve a intentarl
 
 Cloud Scheduler solo envía la orden de ejecución. El monitor no permanece encendido: GitHub reserva un runner
 para cada orden y lo libera al terminar. Cada cinco minutos son 288 lanzamientos diarios, 8.640 en 30 días,
-además del respaldo horario. Recortar segundos no elimina esos arranques. Para eliminarlos conservando la
+además de hasta 96 lanzamientos diarios de respaldo. Recortar segundos no elimina esos arranques. Para eliminarlos conservando la
 frecuencia habría que trasladar el script, su estado y sus avisos a otro servicio de ejecución.
 
 ### 6. Vigila al vigilante (recomendado, gratis)
@@ -264,7 +264,37 @@ dicen las horas que tengas puestas.
 (por defecto `120`, entre `30` y `240`).
 
 **Si cambias una clave** (la del buzón o la de la app de Meta), actualiza el secreto correspondiente. Si el
-correo no sale, la ejecución termina en rojo y GitHub te avisa; el push de ese aviso sí llega y no se repite.
+correo o el push falla, el monitor reintenta solo el canal pendiente mientras el aviso siga vigente.
+La ejecución queda en rojo si no se entrega un aviso previsto. Una transición nueva sustituye al aviso anterior.
+
+## Panel, diagnóstico e informes
+
+Abre `PANEL.md` en la rama `estado` o toca una notificación para ver el diagnóstico y el historial.
+El panel aparece también en el resumen de cada ejecución correcta. Los tres botones de una caída permiten
+reconocerla, pedir otro aviso en 30 minutos o aplazarlo dos horas. El plazo empieza al recibir la pulsación
+en ntfy. Se avisa en la primera comprobación posterior al vencimiento si sigue caído. Los botones caducan
+al cerrar la incidencia. Las notificaciones antiguas sin identificador se ignoran.
+
+El panel agrupa por día de Madrid. La disponibilidad es el tiempo observado en servicio dividido por la suma
+del tiempo observado en servicio y en caída. Se estima con el último estado conocido entre muestras.
+Se excluyen pausas, errores de Meta y huecos mayores que dos intervalos. Los tiempos de recuperación son
+tiempos transcurridos entre detecciones, incluidos posibles huecos. El monitor no sabe quién recuperó el bot.
+Se guardan 31 días de agregados y los últimos 20 cambios en el archivo actual. El historial Git conserva
+las versiones anteriores. Cada muestra actualiza la rama de estado.
+
+| Variable de Actions | Valor inicial | Efecto |
+|---|---|---|
+| `INFORME_SEMANAL` | `1` | Correo el lunes desde las 09:00 de Madrid o al reanudarse esa semana, si hay muestras de la anterior. Usa `0` para desactivarlo. |
+| `INTERVALO_MIN` | `5` | Frecuencia esperada. Avisa por correo tras cuatro intervalos sin lanzamientos externos. Los lanzamientos manuales también cuentan. |
+| `LENTO_MS` | `1000` | Marca respuestas lentas en el panel. |
+| `DEGRADADO_MS` | `3000` | Avisa por correo tras tres respuestas correctas consecutivas por encima o en el umbral. |
+
+El monitor firma `X-Monitor-Salud` con HMAC-SHA256 del texto `monitor-salud-v1:<segundos Unix>`
+y el secreto de la app. Envía la fecha y la firma hexadecimal separadas por dos puntos.
+Los bots sin esta opción siguen funcionando. Si están disponibles, la cola, el tiempo activo y los segundos
+desde el último ciclo se incluyen en el correo de degradación. No se publican en el panel ni en el estado.
+Si el bot indica que el trabajador está detenido se confirma el fallo aunque el HTTP sea 200.
+El control de frecuencia depende de que alguna ejecución llegue a arrancar. Mantén el vigilante externo.
 
 ## Tiempos reales
 
@@ -279,7 +309,7 @@ dura unos segundos; con el bot caído, de 1 a 5 minutos. Un corte de uno o dos m
 - Los registros de Actions de un repositorio público los puede leer cualquiera: el script nunca imprime
   secretos ni la dirección de tu bot. De un servicio de túneles compartido dice solo el servicio
   (`***.trycloudflare.com`); de un dominio propio, ni eso (`*** (dominio propio)`).
-- `estado.json` (rama `estado`, pública) solo guarda fechas y contadores: a qué horas estuvo caído «un bot»,
+- `estado.json` (rama `estado`, pública) guarda fechas, categorías, cursor de ntfy, canales pendientes y contadores,
   pero no de quién es, su dirección ni ningún texto que mande el bot.
 - `monitor.py` nunca recibe el token de GitHub: el checkout no guarda credenciales y solo
   `scripts/workflow.sh` usa el token, para leer y guardar el estado y saber cuándo fue la ejecución anterior.
@@ -294,7 +324,7 @@ dura unos segundos; con el bot caído, de 1 a 5 minutos. Un corte de uno o dos m
 <details>
 <summary>La rama <code>estado</code> y cómo empezar de cero</summary>
 
-En la rama **`estado`**, que solo contiene `estado.json`: así el historial de `main` no se llena de
+En la rama **`estado`**, que contiene `estado.json` y `PANEL.md`. Así el historial de `main` no se llena de
 «Actualiza estado» y tus cambios nunca chocan con los del monitor. El monitor la lee al empezar cada ejecución
 (nunca un estado viejo) y solo hace commit si cambia; si alguien la movió mientras tanto, no la pisa: la
 ejecución termina en rojo y la siguiente parte del estado nuevo.
@@ -323,7 +353,7 @@ workflow por su cuenta.
 
 | Síntoma | Causa y solución |
 |---|---|
-| La ejecución termina en rojo y GitHub te escribe «Run failed» | Falta un secreto o el correo no sale: el registro dice cuál. El aviso pendiente se reintenta solo (salvo si ya llegó al móvil). |
+| La ejecución termina en rojo y GitHub te escribe «Run failed» | Revisa la configuración y los canales de entrega. Si el estado está dañado, restaura una versión válida de la rama de estado. |
 | «Internal server error» antes de empezar los pasos | Fallo interno de GitHub. La siguiente ejecución vuelve a comprobar el bot; se puede reintentar la fallida en Actions. No cuenta como una comprobación correcta al calcular huecos del monitor. |
 | «No puedo comprobar el bot» | Meta lleva 30 minutos sin contestar al monitor: fallo pasajero, o la clave de la app cambió (actualiza `WHATSAPP_APP_SECRET`). |
 | «Meta no tiene ninguna dirección activa» | El webhook de WhatsApp de la app está vacío o sin el campo `messages`: arranca el bot para que lo registre. |

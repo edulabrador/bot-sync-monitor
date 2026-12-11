@@ -337,7 +337,7 @@ class TestMeta(Base):
     def test_respuestas_raras(self):
         for datos in (None, [], {"data": None}, {"data": [None, 3, "x"]}, {"data": [{"fields": None, "active": True}]}):
             with self.subTest(datos=datos):
-                self.assertEqual(self.direccion(datos)[1], "sin_suscripcion")
+                self.assertEqual(self.direccion(datos)[1], "meta")
 
     def test_error_sin_filtrar_la_credencial(self):
         error = urllib.error.HTTPError("https://graph.facebook.com/?access_token=123|secreto-de-la-app", 400, "x", {}, io.BytesIO(b""))
@@ -434,9 +434,9 @@ class TestEventos(Base):
         self.assertTrue(self.dijo("entre 20 y 60"))
 
     def test_boton_ya_lo_se_tras_la_recuperacion_no_silencia(self):
-        evento = [{"tipo": "pausa", "cuando": m._iso(T0), "origen": "boton"}]
+        evento = [{"tipo": "pausa", "cuando": m._iso(T0), "origen": "boton", "incidente": m._iso(T0)}]
         self.assertEqual(m.aplicar_eventos({**m.estado_inicial(), "estado": "arriba"}, evento)["pausa_bot"], "")
-        self.assertEqual(m.aplicar_eventos({**m.estado_inicial(), "estado": "abajo"}, evento)["pausa_bot"], m._iso(T0))
+        self.assertEqual(m.aplicar_eventos({**m.estado_inicial(), "estado": "abajo", "desde": m._iso(T0)}, evento)["pausa_bot"], m._iso(T0))
 
 
 # -- Decisión -----------------------------------------------------------------------------------------------------
@@ -508,7 +508,7 @@ class TestDecidir(Base):
 
     def test_apagado_desde_una_caida_no_arrastra_fechas_viejas(self):
         estado, _ = self.caer()
-        estado = m.aplicar_eventos(estado, [{"tipo": "pausa", "cuando": m._iso(T0 + HORA), "origen": "boton"}])
+        estado = m.aplicar_eventos(estado, [{"tipo": "pausa", "cuando": m._iso(T0 + HORA), "origen": "boton", "incidente": estado["desde"]}])
         estado, correo = m.decidir(estado, mal(), T0 + HORA + 5 * MIN)
         self.assertEqual((estado["estado"], estado["desde"], correo), ("apagado", m._iso(T0), None))
         estado = m.aplicar_eventos(estado, [{"tipo": "arranque", "cuando": m._iso(T0 + timedelta(days=3))}])
@@ -695,7 +695,7 @@ class TestEjecutar(Base):
         self.assertEqual(e.buzon.mensajes[0]["Message-ID"], "<incidente.20261020T100500Z@ejemplo.com>")
         push = e.red.pushes[0]
         self.assertEqual(push["title"], "12:07 · 🔴 El bot no responde")
-        self.assertEqual(push["click"], "https://github.com/alguien/bot-sync-monitor/actions")
+        self.assertEqual(push["click"], "https://github.com/alguien/bot-sync-monitor/blob/estado/PANEL.md")
         boton = push["actions"][0]
         self.assertEqual((boton["action"], boton["url"], boton["clear"]), ("http", f"https://ntfy.sh/{TEMA}-ctl", True))
         self.assertEqual(json.loads(boton["body"])["tipo"], "pausa")
@@ -724,10 +724,13 @@ class TestEjecutar(Base):
         e.red.salud = urllib.error.URLError("caído")
         self.assertEqual(e.correr(T0 + 5 * MIN), 1)
         self.assertEqual(e.estado["estado"], "abajo")
-        for minutos in (10, 15, 20):
-            self.assertEqual(e.correr(T0 + minutos * MIN), 0)
+        self.assertEqual(e.correr(T0 + 10 * MIN), 1)
+        e.buzon.falla = False
+        self.assertEqual(e.correr(T0 + 15 * MIN), 0)
+        self.assertEqual(e.correr(T0 + 20 * MIN), 0)
         self.assertEqual(len(e.red.pushes), 1)
-        self.assertTrue(self.dijo("no se repetirá"))
+        self.assertEqual(len(e.asuntos()), 1)
+        self.assertFalse(e.estado["pendiente"])
 
     def test_correo_roto_sin_push_se_reintenta(self):
         e = Escenario(self, NTFY_TEMA=None)
@@ -735,7 +738,8 @@ class TestEjecutar(Base):
         e.correr(T0)
         e.red.salud = urllib.error.URLError("caído")
         self.assertEqual(e.correr(T0 + 5 * MIN), 1)
-        self.assertNotEqual(e.estado["estado"], "abajo")
+        self.assertEqual(e.estado["estado"], "abajo")
+        self.assertTrue(e.estado["pendiente"]["correo"])
         e.buzon.falla = False
         self.assertEqual(e.correr(T0 + 10 * MIN), 0)
         self.assertEqual(e.estado["estado"], "abajo")
@@ -805,6 +809,190 @@ class TestEjecutar(Base):
                                     capture_output=True, text=True, env={"PATH": os.environ.get("PATH", "")})
         self.assertEqual(salida.returncode, 1)
         self.assertIn("Faltan secretos", salida.stdout)
+
+
+class TestFiabilidad(Base):
+    def test_cambios_horarios_con_y_sin_iana(self):
+        for zona in (m.MADRID, None):
+            with mock.patch.object(m, "MADRID", zona):
+                for dia, utc in (("2026-03-29", "00:30"), ("2026-10-25", "23:30")):
+                    fecha = m.leer_pausa(dia + " 01:30", T0)
+                    self.assertEqual(fecha.strftime("%H:%M"), utc)
+                    self.assertEqual(m.madrid(fecha).strftime("%Y-%m-%d %H:%M"), dia + " 01:30")
+                self.assertEqual(m.madrid(m.leer_pausa("2026-03-29 02:30", T0)).hour, 3)
+                self.assertEqual(m.leer_pausa("2026-10-25 02:30", T0).hour, 0)
+
+    def test_ruta_final(self):
+        self.assertEqual(m.url_de_salud("https://a.org/v1/whatsapp/?x=1"), "https://a.org/v1/salud")
+
+    def test_respuesta_incompleta_no_provoca_rojo(self):
+        e = Escenario(self)
+        e.red.suscripciones = False
+        for minuto in (0, 5, 30):
+            e.correr(T0 + minuto * MIN)
+        self.assertEqual(e.estado["estado"], "desconocido")
+        self.assertEqual(len(e.asuntos()), 1)
+        self.assertIn("No puedo comprobar", e.asuntos()[0])
+        e.red.suscripciones = []
+        e.correr(T0 + 35 * MIN)
+        self.assertEqual(e.estado["estado"], "abajo")
+
+    def test_boton_antiguo_y_sin_id(self):
+        e = Escenario(self)
+        e.red.salud = TimeoutError()
+        e.correr(T0)
+        e.red.salud = (200, {"estado": "ok"})
+        e.correr(T0 + 5 * MIN)
+        e.red.salud = TimeoutError()
+        e.correr(T0 + 10 * MIN)
+        for accion in e.red.pushes[0]["actions"]:
+            e.red.evento(accion["body"], T0 + 14 * MIN)
+        e.red.evento({"tipo": "pausa", "origen": "boton"}, T0 + 14 * MIN)
+        e.correr(T0 + 15 * MIN)
+        self.assertEqual((e.estado["estado"], e.estado["aplazado"]), ("abajo", ""))
+
+    def test_aplazamiento_desde_pulsacion(self):
+        for i, minutos in ((1, 30), (2, 120)):
+            e = Escenario(self)
+            e.red.salud = TimeoutError()
+            e.correr(T0)
+            e.red.evento(e.red.pushes[0]["actions"][i]["body"], T0 + 20 * MIN)
+            e.correr(T0 + (19 + minutos) * MIN)
+            self.assertEqual(len(e.asuntos()), 1)
+            e.correr(T0 + (20 + minutos) * MIN)
+            self.assertEqual(len(e.asuntos()), 2)
+            self.assertEqual(e.estado["aplazado"], "")
+
+    def test_relectura_de_arranque_no_repite_el_aplazamiento(self):
+        e = Escenario(self)
+        e.red.salud = TimeoutError()
+        e.correr(T0)
+        e.red.evento({"tipo": "arranque", "causa": "reinicio"}, T0 + 5 * MIN)
+        e.red.evento(e.red.pushes[0]["actions"][1]["body"], T0 + 6 * MIN)
+        for minuto in (10, 36, 40, 45):
+            e.correr(T0 + minuto * MIN)
+        self.assertEqual(len(e.asuntos()), 2)
+        self.assertEqual(e.estado["aplazado"], "")
+
+    def test_reintenta_solo_push(self):
+        e = Escenario(self)
+        e.red.salud = TimeoutError()
+        with mock.patch.object(m, "avisar_movil", return_value=False):
+            self.assertEqual(e.correr(T0), 1)
+        self.assertTrue(e.estado["pendiente"]["push"])
+        self.assertEqual(e.correr(T0 + 5 * MIN), 0)
+        self.assertEqual((len(e.asuntos()), len(e.red.pushes)), (1, 1))
+
+    def test_no_reenvia_alerta_obsoleta(self):
+        e = Escenario(self)
+        e.red.salud = TimeoutError()
+        e.buzon.falla = True
+        e.correr(T0)
+        e.buzon.falla = False
+        e.red.salud = (200, {"estado": "ok"})
+        e.correr(T0 + 5 * MIN)
+        self.assertFalse(e.estado["pendiente"])
+        self.assertIn("vuelve", e.asuntos()[0])
+
+    def test_corrupcion_no_sobrescribe(self):
+        e = Escenario(self)
+        for contenido in ('{', '[]', '{"estado":"abajo"}', '{"estado":"arriba","dias":{"x":{}}}',
+                          '{"estado":"arriba","fallos":-1}', '{"estado":"arriba","pendiente":{"x":1}}'):
+            Path(e.ruta).write_text(contenido)
+            with self.assertRaises(ValueError):
+                e.correr(T0)
+            self.assertEqual(Path(e.ruta).read_text(), contenido)
+
+    def test_escritura_interrumpida(self):
+        e = Escenario(self)
+        e.correr(T0)
+        original = e.archivo
+        with mock.patch.object(m.os, "replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                e.correr(T0 + 5 * MIN)
+        self.assertEqual(e.archivo, original)
+        self.assertEqual(os.listdir(os.path.dirname(e.ruta)), ["estado.json"])
+
+    def test_firma_y_datos_privados(self):
+        import hashlib
+        import hmac
+        red = Red()
+        red.salud = (200, {"estado": "ok", "cola_pendiente": 4, "tiempo_activo_segundos": 999, "texto": "privado"})
+        def abrir(req, timeout):
+            if req.full_url.endswith("/salud"):
+                fecha, firma = req.get_header("X-monitor-salud").split(":")
+                self.assertEqual(firma, hmac.new(b"x", f"monitor-salud-v1:{fecha}".encode(), hashlib.sha256).hexdigest())
+            return red(req, timeout)
+        r = m.comprobar(entorno(), abrir)
+        self.assertEqual(r["cola_pendiente"], 4)
+        self.assertNotIn("texto", r)
+        red.salud = (200, {"estado": "ok", "worker": False})
+        self.assertEqual(m.comprobar(entorno(), abrir, intentos=1)["causa"], "sin_worker")
+        red.salud = (200, {"estado": "ok", "segundos_desde_ciclo": 601})
+        self.assertEqual(m.comprobar(entorno(), abrir, intentos=1)["causa"], "sin_worker")
+
+    def test_panel_privado_y_degradacion(self):
+        e = Escenario(self, DEGRADADO_MS="2500")
+        panel = Path(e.ruta).with_name("PANEL.md")
+        e.entorno["PANEL_RUTA"] = str(panel)
+        with mock.patch.object(m, "comprobar", return_value=dict(ok(), ms=2900, cola_pendiente=98765)):
+            for i in range(5):
+                e.correr(T0 + 5 * i * MIN)
+        self.assertEqual(len(e.asuntos()), 1)
+        self.assertIn("lentitud", e.asuntos()[0])
+        publico = panel.read_text("utf8") + json.dumps(e.archivo)
+        self.assertIn("2900 ms", publico)
+        self.assertNotIn("98765", publico)
+        self.assertNotIn(TEMA, publico)
+        e.correr(T0 + 25 * MIN)
+        self.assertEqual(e.estado["aviso_lento"], 0)
+
+    def test_respaldo_no_oculta_perdida_de_frecuencia(self):
+        e = Escenario(self, GITHUB_EVENT_NAME="workflow_dispatch")
+        e.correr(T0)
+        e.entorno["GITHUB_EVENT_NAME"] = "schedule"
+        for minutos in (10, 25, 40):
+            e.correr(T0 + minutos * MIN)
+        self.assertEqual(len(e.asuntos()), 1)
+        self.assertTrue(e.estado["aviso_frecuencia"])
+        e.entorno["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        for minutos in (45, 50):
+            e.correr(T0 + minutos * MIN)
+        self.assertFalse(e.estado["aviso_frecuencia"])
+
+    def test_informe_semanal_una_vez_y_reintento(self):
+        e = Escenario(self, INFORME_SEMANAL="1")
+        e.correr(T0)
+        e.correr(T0 + 5 * MIN)
+        lunes = T0 + timedelta(days=6)
+        e.buzon.falla = True
+        self.assertEqual(e.correr(lunes), 1)
+        e.buzon.falla = False
+        e.correr(lunes + 5 * MIN)
+        e.correr(lunes + 10 * MIN)
+        self.assertEqual(len(e.asuntos()), 1)
+        self.assertIn("Informe semanal", e.asuntos()[0])
+
+    def test_disponibilidad_y_huecos(self):
+        e = Escenario(self)
+        e.correr(T0)
+        e.red.salud = TimeoutError()
+        e.correr(T0 + 5 * MIN)
+        e.red.salud = (200, {"estado": "ok"})
+        e.correr(T0 + 10 * MIN)
+        e.correr(T0 + 60 * MIN)
+        dia = e.estado["dias"]["2026-10-20"]
+        self.assertEqual((dia["ok"], dia["caida"], dia["desconocido"]), (300, 300, 3000))
+        self.assertEqual((dia["incidencias"], dia["maxima"], dia["recuperaciones"]), (1, 300, 1))
+
+    def test_reparto_medianoche_y_retencion(self):
+        e = Escenario(self)
+        e.correr(T0 + 12 * HORA - 2 * MIN)
+        e.correr(T0 + 12 * HORA + 3 * MIN)
+        self.assertEqual(e.estado["dias"]["2026-10-20"]["ok"], 120)
+        self.assertEqual(e.estado["dias"]["2026-10-21"]["ok"], 180)
+        e.correr(T0 + timedelta(days=100))
+        self.assertEqual(len(e.estado["dias"]), 31)
 
 
 if __name__ == "__main__":
