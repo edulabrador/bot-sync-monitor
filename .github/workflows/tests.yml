@@ -6,6 +6,8 @@ on:
     paths:
       - "monitor.py"
       - "estadisticas.py"
+      - "prevencion.py"
+      - "panel.html"
       - "scripts/**"
       - "tests/**"
       - ".github/workflows/**"
@@ -13,6 +15,8 @@ on:
     paths:
       - "monitor.py"
       - "estadisticas.py"
+      - "prevencion.py"
+      - "panel.html"
       - "scripts/**"
       - "tests/**"
       - ".github/workflows/**"

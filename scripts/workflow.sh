@@ -120,18 +120,21 @@ latido() {
 vigilante() {
   local url="${HEALTHCHECK_URL:-}" sufijo=""
   if [ -z "$url" ]; then
-    echo "Sin HEALTHCHECK_URL: nadie avisará si el monitor deja de ejecutarse."
+    echo "::warning::Sin HEALTHCHECK_URL. No hay latido externo configurado."
+    if [ "${EXIGIR_VIGILANTE:-0}" = "1" ]; then return 1; fi
     return 0
   fi
   case "$url" in
     https://*) ;;
-    *) echo "HEALTHCHECK_URL debe empezar por https://: no se avisa." >&2; return 0 ;;
+    *) echo "HEALTHCHECK_URL debe empezar por https://: no se avisa." >&2; return 1 ;;
   esac
   [ "${RESULTADO:-success}" = "success" ] || sufijo="/fail"
-  if curl -fsS -m 10 --retry 3 -o /dev/null "${url%/}$sufijo"; then
+  local estado_http
+  if estado_http=$(curl -fs -m 10 --retry 3 -o /dev/null -w '%{http_code}' "${url%/}$sufijo") && [[ "$estado_http" == 2?? ]]; then
     echo "Vigilante avisado (${RESULTADO:-success})."
   else
     echo "No se pudo avisar al vigilante."
+    return 1
   fi
 }
 
