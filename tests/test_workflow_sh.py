@@ -147,14 +147,15 @@ class TestWorkflowSh(unittest.TestCase):
         self.assertEqual(salida.returncode, 0)
         self.assertIn("Sin HEALTHCHECK_URL", salida.stdout)
         salida = self.script("vigilante", env={"HEALTHCHECK_URL": "http://hc-ping.com/uuid"})
-        self.assertEqual(salida.returncode, 0)
+        self.assertEqual(salida.returncode, 1)
         self.assertIn("debe empezar por https://", salida.stderr)
+        self.assertEqual(self.script("vigilante", env={"EXIGIR_VIGILANTE": "1"}).returncode, 1)
 
     def test_vigilante_avisa_del_resultado(self):
         registro = self.dir / "curl.log"
         falso = self.dir / "bin"
         falso.mkdir()
-        (falso / "curl").write_text(f'#!/bin/sh\nfor a; do last="$a"; done\necho "$last" >> "{registro}"\n')
+        (falso / "curl").write_text(f'#!/bin/sh\nfor a; do last="$a"; done\necho "$last" >> "{registro}"\necho 200\n')
         (falso / "curl").chmod(0o755)
         ruta = f"{falso}{os.pathsep}{os.environ.get('PATH', '')}"
         for resultado in ("success", "failure", "cancelled"):

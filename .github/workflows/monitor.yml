@@ -56,6 +56,15 @@ jobs:
           LENTO_MS: ${{ vars.LENTO_MS }}
           DEGRADADO_MS: ${{ vars.DEGRADADO_MS }}
           INFORME_SEMANAL: ${{ vars.INFORME_SEMANAL || '1' }}
+          INFORME_MENSUAL: ${{ vars.INFORME_MENSUAL || '1' }}
+          CAMPANA: ${{ vars.CAMPANA }}
+          INTERVALO_CAMPANA: ${{ vars.INTERVALO_CAMPANA }}
+          SILENCIO_CAMPANA: ${{ vars.SILENCIO_CAMPANA }}
+          APERTURA: ${{ vars.APERTURA }}
+          CIERRE: ${{ vars.CIERRE }}
+          COLA_AVISO: ${{ vars.COLA_AVISO }}
+          ESPERA_COLA: ${{ vars.ESPERA_COLA }}
+          VENCIMIENTOS: ${{ secrets.VENCIMIENTOS }}
         run: |
           python3 monitor.py --estado "$RUNNER_TEMP/estado.json"
           cat "$RUNNER_TEMP/PANEL.md" >> "$GITHUB_STEP_SUMMARY"
@@ -82,5 +91,6 @@ jobs:
         if: always()
         env:
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+          EXIGIR_VIGILANTE: ${{ vars.EXIGIR_VIGILANTE }}
           RESULTADO: ${{ job.status }}
         run: bash scripts/workflow.sh vigilante

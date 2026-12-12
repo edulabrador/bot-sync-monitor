@@ -57,7 +57,7 @@ INTENTOS, ESPERA_ENTRE_INTENTOS, TIEMPO_MAXIMO = 3, 20, 10
 PRIORIDAD_PUSH = 4  # alta: suena y se ve; la misma para todas, para que el móvil las ordene por hora
 SECRETOS = ("WHATSAPP_APP_ID", "WHATSAPP_APP_SECRET", "SMTP_SERVIDOR", "SMTP_USUARIO", "SMTP_CLAVE", "AVISOS_EMAIL")
 NOMBRE_POR_DEFECTO, ARRANQUE_POR_DEFECTO = "Bot de mensajería", "el script de arranque del bot"
-TIPOS_DE_EVENTO = ("pausa", "arranque", "caida_avisada")
+TIPOS_DE_EVENTO = ("pausa", "arranque", "caida_avisada", "recuperacion")
 CAMPOS_PRIVADOS = ("contexto",)  # texto libre del bot: vive solo en memoria, nunca en estado.json (es público)
 # Servicios de túneles con dominio compartido: nombrarlos no dice de quién es el bot. Un dominio propio, sí.
 TUNELES_COMPARTIDOS = ("trycloudflare.com", "ngrok-free.app", "ngrok-free.dev", "ngrok.app", "ngrok.io", "loca.lt",
@@ -309,7 +309,10 @@ def comprobar_salud(url: str, abrir, dormir=time.sleep, intentos: int = INTENTOS
                         continue
                     if metricas is not None:
                         metricas["ms"] = round((time.monotonic() - inicio) * 1000)
-                        for k in ("cola_pendiente", "tiempo_activo_segundos", "segundos_desde_ciclo"):
+                        for k in ("base", "tienda", "ia", "whatsapp"):
+                            if cuerpo.get(k) in ("ok", "fallo", "respaldo"):
+                                metricas[k] = cuerpo[k]
+                        for k in ("cola_pendiente", "tiempo_activo_segundos", "segundos_desde_ciclo", "espera_cola", "aumentos"):
                             if type(cuerpo.get(k)) is int and 0 <= cuerpo[k] < 10**10:
                                 metricas[k] = cuerpo[k]
                     return "ok", ""
@@ -375,7 +378,7 @@ def estado_inicial() -> dict:
     return {"estado": "desconocido", "desde": "", "fallos": 0, "primer_fallo": "", "causa": "", "ultimo_correo": "",
             "recordatorios": 0, "pausa_bot": "", "aviso_bot": "", "contexto": "", "ntfy_ultimo": "",
             "sin_comprobar": "", "aviso_sin_comprobar": "", "aplazado": "", "ultimo_boton": "", "pendiente": {},
-            "dias": {}, "ultima_muestra": "", "categoria": "", "informe": "", "lentos": 0,
+            "dias": {}, "prevencion": {}, "ultima_muestra": "", "categoria": "", "informe": "", "lentos": 0,
             "aviso_lento": 0, "ultimo_programado": "", "aviso_frecuencia": 0, "historial": []}
 
 
@@ -429,7 +432,8 @@ def recordatorios_debidos(tiempo: timedelta) -> int:
     return debidos
 
 
-def decidir(anterior: dict, resultado: dict | None, ahora: datetime, ultima: datetime | None = None) -> tuple[dict, dict | None]:
+def decidir(anterior: dict, resultado: dict | None, ahora: datetime, ultima: datetime | None = None,
+            campana=False) -> tuple[dict, dict | None]:
     """Nuevo estado y, si toca, el aviso {'tipo': 'caida'|'recordatorio'|'vuelta'|'apagado'|'sin_comprobar'|
     'comprobando', ...}.
 
@@ -487,6 +491,8 @@ def decidir(anterior: dict, resultado: dict | None, ahora: datetime, ultima: dat
     elif antes == "abajo":
         desde = _fecha(anterior.get("desde")) or ahora
         debidos = recordatorios_debidos(ahora - desde)
+        if campana and ahora - desde >= timedelta(minutes=10):
+            debidos = max(1, debidos)
         vencimiento = _fecha(nuevo["aplazado"])
         if (ahora >= vencimiento if vencimiento else debidos > int(anterior.get("recordatorios") or 0)):
             nuevo["aplazado"] = ""
@@ -609,11 +615,16 @@ def redactar(correo: dict, ahora: datetime, entorno: dict | None = None, silenci
     recordatorio = tipo == "recordatorio"
     titulo = "El bot sigue sin responder" if recordatorio else "El bot no responde"
     asunto = f"🔴 {titulo} · desde {desde}" + (f" ({tiempo})" if recordatorio else "")
-    filas = [("Qué ha pasado", "Los clientes que escriban por WhatsApp no reciben respuesta del bot."),
+    from prevencion import perfil
+    en_campana = perfil(entorno, madrid(ahora))
+    if en_campana:
+        pie = "Modo campaña. Se confirma el fallo tras 30 segundos." + (PIE_BOTON if entorno.get("NTFY_TEMA") else "")
+    filas = [("Qué ha pasado", "No se ha podido confirmar que el bot atienda los mensajes de WhatsApp."),
              ("Sin responder desde", f"{desde} (primera comprobación fallida)"),
              ("Comprobado", cuando(ahora, ahora)), ("Tiempo sin responder", tiempo if recordatorio else ""),
              ("Monitor parado", parado), ("Causa probable", causa), ("Detalle técnico", detalle),
-             ("Siguiente aviso", siguiente(silencio))]
+             ("Siguiente aviso", "Al recuperarse o desde el minuto 10 de caída. Después a las 3 h y según el calendario habitual."
+              if en_campana else siguiente(silencio))]
     texto, html = correo_html("alta", titulo, filas, que_hacer, pie, marca)
     push = (f"Desde {desde} ({tiempo}). " if recordatorio else "") + f"{causa_corta}\nQué hacer: {accion_corta}"
     return {"asunto": asunto, "texto": texto, "html": html, "push_titulo": f"🔴 {titulo}", "push_texto": push.strip(),
@@ -800,7 +811,18 @@ def guardar_estado(ruta: str, estado: dict) -> None:
     descriptor, temporal = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(ruta)))
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as archivo:
-            json.dump(publico, archivo, ensure_ascii=False, indent=1, sort_keys=True)
+            # Una fila por campo y por día. Git puede comprimir las líneas que no cambian.
+            archivo.write("{\n")
+            for indice, (k, v) in enumerate(sorted(publico.items())):
+                if indice:
+                    archivo.write(",\n")
+                archivo.write(json.dumps(k) + ":")
+                if k == "dias":
+                    archivo.write("{\n" + ",\n".join(json.dumps(d) + ":" + json.dumps(f, separators=(",", ":"))
+                                                     for d, f in sorted(v.items())) + "\n}")
+                else:
+                    json.dump(v, archivo, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            archivo.write("}")
             archivo.write("\n")
             archivo.flush()
             os.fsync(archivo.fileno())
@@ -854,12 +876,25 @@ def entregar(anterior, nuevo, correo, entorno, ahora, abrir, smtp, silencio):
     return 0
 
 
-def telemetria(e, anterior, resultado, ahora, entorno, smtp, previa):
+def telemetria(e, anterior, resultado, ahora, entorno, smtp, previa, eventos):
     from estadisticas import panel, registrar, resumen
+    import prevencion
+    from copy import deepcopy
     local = madrid(ahora)
     hoy = local.date()
-    intervalo = _entero(entorno.get("INTERVALO_MIN"), 5, 1, 120)
-    registrar(e, anterior, resultado, ahora.replace(microsecond=0), madrid, intervalo)
+    campana = prevencion.perfil(entorno, local)
+    intervalo = _entero(entorno.get("INTERVALO_CAMPANA" if campana else "INTERVALO_MIN"), 5, 1, 120)
+    p = e["prevencion"] = deepcopy(anterior["prevencion"]) or prevencion.inicial()
+    apertura = _entero(entorno.get("APERTURA"), 9, 0, 23)
+    cierre = _entero(entorno.get("CIERRE"), 21, apertura + 1, 24)
+    registrar(e, anterior, resultado, ahora.replace(microsecond=0), madrid, intervalo, (apertura, cierre))
+    for evento in eventos:
+        if evento["tipo"] == "recuperacion":
+            instante = _fecha(evento["cuando"])
+            if int(instante.timestamp()) > p["recuperacion"]:
+                p["recuperacion"] = int(instante.timestamp())
+                dia = str(madrid(instante).date())
+                e["dias"].get(dia, e["dias"][str(hoy)])["automaticas"] += 1
     codigo = 0
 
     def informar(titulo, filas, accion):
@@ -874,9 +909,19 @@ def telemetria(e, anterior, resultado, ahora, entorno, smtp, previa):
             codigo = 1
             return False
 
+    try:
+        fechas = prevencion.calendario(entorno.get("VENCIMIENTOS"))
+        prevencion.vencimientos(p, fechas, hoy, informar)
+    except (ValueError, TypeError):
+        _decir("Revisa el JSON del secreto VENCIMIENTOS.")
+        codigo = 1
+    umbrales = (_entero(entorno.get("COLA_AVISO"), 5 if campana else 10, 1, 100000),
+                _entero(entorno.get("ESPERA_COLA"), 180 if campana else 300, 30, 86400))
     ms = (resultado or {}).get("ms")
     lento = _entero(entorno.get("LENTO_MS"), 1000, 1, 9999)
     grave = _entero(entorno.get("DEGRADADO_MS"), 3000, lento + 1, 10000)
+    prevencion.diagnosticar(p, resultado, ahora, intervalo, campana, informar, umbrales, grave)
+    prevencion.informes(p, e["dias"], local, campana, entorno.get("INFORME_MENSUAL") == "1", informar)
     nivel = "sin muestra" if ms is None else "degradada" if ms >= grave else "lenta" if ms >= lento else "normal"
     if ms is None or ms < grave:
         e["lentos"] = e["aviso_lento"] = 0
@@ -893,9 +938,10 @@ def telemetria(e, anterior, resultado, ahora, entorno, smtp, previa):
 
     if not previa and entorno.get("GITHUB_EVENT_NAME") in ("schedule", "workflow_dispatch"):
         ultimo = _fecha(e["ultimo_programado"]) or _fecha(entorno.get("ULTIMA_EJECUCION")) or ahora
-        if ahora - ultimo >= timedelta(minutes=4 * intervalo):
+        frecuencia = _entero(entorno.get("INTERVALO_MIN"), 5, 1, 120)
+        if ahora - ultimo >= timedelta(minutes=4 * frecuencia):
             if not e["aviso_frecuencia"] and informar("Comprobaciones menos frecuentes de lo previsto",
-                    [("Última referencia", hora(ultimo)), ("Frecuencia prevista", f"{intervalo} min")],
+                    [("Última referencia", hora(ultimo)), ("Frecuencia prevista", f"{frecuencia} min")],
                     "Revisa Cloud Scheduler, el token y las ejecuciones de GitHub Actions."):
                 e["aviso_frecuencia"] = 1
         elif entorno["GITHUB_EVENT_NAME"] == "workflow_dispatch":
@@ -904,7 +950,7 @@ def telemetria(e, anterior, resultado, ahora, entorno, smtp, previa):
             e["ultimo_programado"] = _iso(ahora)
 
     lunes = hoy - timedelta(days=hoy.weekday())
-    if (entorno.get("INFORME_SEMANAL") == "1" and e["informe"] != lunes.isoformat()
+    if (not campana and entorno.get("INFORME_SEMANAL") == "1" and e["informe"] != lunes.isoformat()
             and (hoy > lunes or local.hour >= 9)):
         inicio, fin = lunes - timedelta(days=7), lunes - timedelta(days=1)
         if not any(inicio.isoformat() <= d <= fin.isoformat() for d in e["dias"]) or informar(
@@ -938,14 +984,15 @@ def ronda(ruta: str, entorno: dict, ahora: datetime, abrir, dormir, smtp, silenc
         else:
             _decir(f"El bot NO responde: {resultado['causa']} ({' · '.join(x for x in (resultado['dominio'], resultado['detalle']) if x)}).")
     ultima = previa or _fecha(entorno.get("ULTIMA_EJECUCION") or "")
-    nuevo, correo = decidir(anterior, resultado, ahora, ultima)
+    from prevencion import perfil
+    nuevo, correo = decidir(anterior, resultado, ahora, ultima, perfil(entorno, madrid(ahora)))
     if ultima and ahora - ultima > HUECO and not previa:
         _decir(f"El monitor no se ejecutó entre {hora(ultima)} y {hora(ahora)} (hora de Madrid).")
     # La causa de un arranque se vuelve a leer de ntfy mientras el bot no responda (no se guarda en el estado).
     consumido = resultado is not None and resultado["ok"]
     nuevo["ntfy_ultimo"] = ultimo if reanudar is None or consumido else reanudar
     codigo = entregar(anterior, nuevo, correo, entorno, ahora, abrir, smtp, silencio)
-    fallo, panel = telemetria(nuevo, anterior, resultado, ahora, entorno, smtp, previa)
+    fallo, panel = telemetria(nuevo, anterior, resultado, ahora, entorno, smtp, previa, eventos)
     codigo = max(codigo, fallo)
     _decir(f"Estado: {nuevo['estado']} · fallos seguidos: {nuevo['fallos']}" + (f" · causa: {nuevo['causa']}" if nuevo["causa"] else ""))
     guardar_estado(ruta, nuevo)
@@ -965,8 +1012,12 @@ def ejecutar(ruta: str, entorno: dict, ahora: datetime | None = None, abrir=None
         _decir("Faltan secretos del repositorio: " + ", ".join(faltan))
         return 1
     abrir = abrir or abridor()
-    silencio = leer_silencio(entorno.get("HORAS_SILENCIO", ""))
     primero = ahora or datetime.now(timezone.utc)
+    from prevencion import perfil
+    campana = perfil(entorno, madrid(primero))
+    if campana and confirmar:
+        confirmar = 30
+    silencio = leer_silencio((entorno.get("SILENCIO_CAMPANA") if campana else None) or entorno.get("HORAS_SILENCIO", ""))
     codigo, repetir = ronda(ruta, entorno, primero, abrir, dormir, smtp, silencio)
     if repetir and confirmar:
         _decir(f"-- Confirmación del fallo en {confirmar} s")
@@ -981,6 +1032,26 @@ def _entero(texto, defecto: int, minimo: int, maximo: int) -> int:
         return min(maximo, max(minimo, int(texto)))
     except (TypeError, ValueError):
         return defecto
+
+
+def lote(ruta, entorno, ejecutar_una=ejecutar, reloj=time.monotonic, dormir=time.sleep, ahora=None):
+    """En campaña agrupa muestras de un minuto en un único lanzamiento y un único commit."""
+    from prevencion import perfil
+    inicio = reloj()
+    confirmar = _entero(entorno.get("CONFIRMAR"), 120, 30, 240)
+    activo = perfil(entorno, madrid(ahora or datetime.now(timezone.utc)))
+    minutos = _entero(entorno.get("INTERVALO_MIN"), 5, 1, 5)
+    intervalo = _entero(entorno.get("INTERVALO_CAMPANA"), 5, 1, 5)
+    repetir = activo and entorno.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    codigo = ejecutar_una(ruta, entorno, confirmar=confirmar)
+    if repetir:
+        for minuto in range(intervalo, minutos, intervalo):
+            espera = inicio + minuto * 60 - reloj()
+            if codigo or espera <= 0:
+                break
+            dormir(espera)
+            codigo = ejecutar_una(ruta, dict(entorno, GITHUB_EVENT_NAME="", ULTIMA_EJECUCION=""), confirmar=confirmar)
+    return codigo
 
 
 def main():
@@ -1004,7 +1075,7 @@ def main():
         print(ejecucion_anterior(respuesta, entorno.get("GITHUB_RUN_ID", "")))
         return
     try:
-        sys.exit(ejecutar(argumentos.estado, entorno, confirmar=_entero(entorno.get("CONFIRMAR"), 120, 30, 240)))
+        sys.exit(lote(argumentos.estado, entorno))
     except (OSError, ValueError, TypeError, OverflowError) as error:
         _decir(f"No se pudo validar o guardar el estado ({type(error).__name__}). Revisa la rama estado.")
         sys.exit(1)

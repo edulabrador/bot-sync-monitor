@@ -13,7 +13,7 @@ apuntando a una dirección que ya no existe. Un bot no puede avisar de su propia
 
 - **GitHub Actions sin coste de cómputo:** runners estándar en un repositorio público. ntfy no necesita cuenta, Google Cloud
   Scheduler (opcional) incluye 3 tareas gratis al mes y healthchecks.io (opcional) tiene plan gratuito.
-- **Sin dependencias:** dos módulos de Python (`monitor.py` y `estadisticas.py`, solo biblioteca estándar), un script de shell para
+- **Sin dependencias:** módulos de Python con biblioteca estándar, un script de shell para
   los pasos de git y un workflow.
 - **Sin datos tuyos en el código ni en el historial:** todo lo privado va en secretos cifrados de GitHub.
 - **Con tests:** `python -m unittest discover -s tests -v` (también corren solos en cada push).
@@ -279,8 +279,9 @@ El panel agrupa por día de Madrid. La disponibilidad es el tiempo observado en 
 del tiempo observado en servicio y en caída. Se estima con el último estado conocido entre muestras.
 Se excluyen pausas, errores de Meta y huecos mayores que dos intervalos. Los tiempos de recuperación son
 tiempos transcurridos entre detecciones, incluidos posibles huecos. El monitor no sabe quién recuperó el bot.
-Se guardan 31 días de agregados y los últimos 20 cambios en el archivo actual. El historial Git conserva
-las versiones anteriores. Cada muestra actualiza la rama de estado.
+Se guardan 93 días de agregados, 24 franjas horarias, hasta 96 latencias de referencia y los últimos 20 cambios.
+El historial Git conserva versiones anteriores. Cada lanzamiento publica un estado, incluso si toma varias muestras.
+Para reducir el tamaño del historial, los días se guardan en líneas independientes y se omiten commits idénticos.
 
 | Variable de Actions | Valor inicial | Efecto |
 |---|---|---|
@@ -295,6 +296,56 @@ Los bots sin esta opción siguen funcionando. Si están disponibles, la cola, el
 desde el último ciclo se incluyen en el correo de degradación. No se publican en el panel ni en el estado.
 Si el bot indica que el trabajador está detenido se confirma el fallo aunque el HTTP sea 200.
 El control de frecuencia depende de que alguna ejecución llegue a arrancar. Mantén el vigilante externo.
+
+### Prevención y diagnóstico
+
+Abre [panel.html](panel.html) en un navegador local. Selecciona un archivo de estado o pulsa «Consultar GitHub»
+para leer los agregados públicos de este repositorio. El panel no se publica como sitio. No envía el archivo
+seleccionado. Los periodos de 7, 30 y 90 días incluyen el día de la última muestra. La vista de 24 horas
+usa franjas horarias y marca los datos con más de 25 minutos de antigüedad.
+
+El diagnóstico firmado puede incluir el estado de la base y observaciones de los últimos 15 minutos de IA,
+WooCommerce y envío por WhatsApp. No envía consultas de pago, pedidos ni mensajes de prueba. Un proveedor
+sin actividad reciente queda sin confirmar. Un error observado genera un correo con una acción específica.
+Se informa de la recuperación al recibir otra muestra correcta. Se registra cuántas muestras tenían al menos
+cinco tareas. Los recuentos exactos de la cola y la antigüedad de cada tarea no se publican.
+
+La cola avisa tras tres aumentos consecutivos, diez tareas durante tres minutos o una espera de cinco minutos.
+El aviso se emite al observar la condición y depende de la frecuencia de comprobación. La latencia también
+se compara con su referencia tras 20 muestras. Se avisa tras tres respuestas que alcanzan el mayor de
+500 ms, tres veces la mediana o 1,5 veces el percentil 95. Un corte aislado no dispara el aviso.
+
+| Variable en Actions | Funcionamiento |
+|---|---|
+| `CAMPANA` | Desactivada por defecto. Usa `1` para campaña o `auto` del 1 de diciembre al 7 de enero, hora de Madrid. |
+| `INTERVALO_CAMPANA` | Por defecto 5 minutos. Con `1` y lanzamientos externos cada cinco minutos, toma hasta cinco muestras por ejecución. |
+| `SILENCIO_CAMPANA` | Horas de silencio durante la campaña. Si falta, hereda el horario normal. |
+| `COLA_AVISO`, `ESPERA_COLA` | Umbrales de tareas y segundos. En campaña se usan cinco tareas durante un minuto y 180 segundos de espera salvo ajuste explícito. |
+| `INFORME_MENSUAL` | `1` por defecto. Resume el mes anterior desde las 09:00 de Madrid y compara con el precedente. Usa `0` para desactivarlo. |
+| `APERTURA`, `CIERRE` | Horas del intervalo comercial diario, de 9 inclusive a 21 exclusive por defecto. Se cuenta la hora de confirmación. |
+| `EXIGIR_VIGILANTE` | Con `1` falla la ejecución si falta el secreto `HEALTHCHECK_URL`. Un destino configurado que falla siempre se señala. |
+
+En campaña se confirma a los 30 segundos, se adelanta el primer recordatorio al minuto 10 y se sustituye el
+informe semanal por uno diario. Solo los lanzamientos externos o manuales agrupan muestras, hasta cinco minutos
+por lote. Si una comprobación falla o rebasa la siguiente hora prevista, se detiene el lote. El guardado se
+hace al final. Los retrasos de GitHub pueden afectar a la frecuencia. El modo intensivo aumenta el tiempo
+de ejecución. Comprueba los límites de la cuenta antes de usarlo. No cambia la configuración de Cloud Scheduler.
+
+El secreto opcional `VENCIMIENTOS` contiene únicamente nombres y fechas conocidas, nunca claves. Ejemplo
+`{"GitHub Scheduler":"2027-03-15","Meta":"2027-04-30","TLS":"2027-06-01"}`. El propietario actualiza las fechas
+al renovar. El aviso llega al primer umbral pendiente de 30, 15, 7, 1 o 0 días. No se consultan credenciales
+ni se renuevan automáticamente. El aviso mensual cuenta eventos `recuperacion` del supervisor local recibidos
+por ntfy. No atribuye al supervisor todas las recuperaciones observadas.
+
+### Vigilancia independiente opcional
+
+Configura Healthchecks.io como se explica arriba o utiliza un tercer equipo independiente con Python y SMTP.
+Para esta segunda opción, una vez que haya una muestra del nuevo monitor, programa cada cinco minutos en ese
+equipo `python scripts/vigilar_monitor.py --repo usuario/repositorio --estado-local control-vigilante.json`.
+Usa las mismas variables SMTP y AVISOS_EMAIL. Reserva un archivo local exclusivo para el vigilante.
+Se avisa a los 25 minutos sin muestras o tras tres lecturas fallidas seguidas y se notifica la recuperación.
+La lectura pública de GitHub puede tener retraso de caché. Si vas a desactivar la vigilancia intencionadamente,
+pausa también el control externo. El código no programa tareas ni crea cuentas por sí solo.
 
 ## Tiempos reales
 

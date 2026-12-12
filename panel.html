@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://raw.githubusercontent.com">
+<title>Disponibilidad · Monitor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#152f38;font:16px/1.5 system-ui,sans-serif}
+main{width:min(1080px,94%);margin:38px auto}header,nav,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.04em}h2{font-size:17px}
+small,p,caption{color:#48636b}small{font-size:13px;font-weight:600}button,.pick{font:inherit;font-weight:600;font-size:14px;cursor:pointer;border:1px solid #b8cacf;border-radius:8px;padding:9px 14px;background:white;color:#163d46}
+button:hover,.pick:hover{border-color:#087762}button[aria-pressed=true],#sync{background:#12483f;color:white}button:focus-visible,.pick:focus-within{outline:3px solid #e99029}
+input{position:absolute;width:1px;height:1px;opacity:0}
+section,article{background:white;border:1px solid #dce5e6;border-radius:14px;padding:22px;margin-top:16px}
+#cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}strong{display:block;font-size:clamp(20px,3vw,33px);font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+#state{background:#133a3e;color:white}#state p{color:#c4e7df}#status{font-size:20px}#periods{display:flex;gap:4px;flex-wrap:wrap}
+#periods button{padding:7px 12px}#chart{display:flex;align-items:stretch;gap:2px;height:156px;margin:18px 0 8px;border-bottom:1px solid #cedddd;background:repeating-linear-gradient(#e4edef 0 1px,transparent 1px 25%)}
+#chart button{min-width:0;flex:1;padding:0;border:0;border-radius:3px 3px 0 0;background:linear-gradient(to top,var(--color) var(--height),transparent var(--height))}
+#chart button:hover,#chart button:focus{outline:2px solid #0e3734;outline-offset:1px}#detail{min-height:26px;margin-top:12px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:10px 0;border-bottom:1px solid #e5eeef}th{font-size:13px}#msg{margin-top:14px}
+@media(max-width:680px){#cards{grid-template-columns:repeat(2,1fr)}article,section{padding:14px}main{margin:20px auto}#chart{gap:1px}th,td{font-size:13px}}
+</style>
+<main>
+<header><div><small>MONITOR DE WHATSAPP</small><h1>Disponibilidad del bot</h1></div>
+<nav><label class="pick">Abrir estado.json<input id="file" type="file" accept=".json"></label><button id="sync">Consultar GitHub</button></nav></header>
+<p id="msg" role="status">Abre una copia del estado o consulta la rama pública del monitor. El archivo local no se envía.</p>
+<section class="row" id="state"><div><h2 id="status">Sin datos cargados</h2><p id="last">Hora de Madrid</p></div>
+<div id="periods" aria-label="Periodo"><button data-n="1">24 h</button><button data-n="7">7 días</button><button data-n="30" aria-pressed="true">30 días</button><button data-n="90">90 días</button></div></section>
+<div id="cards"></div>
+<section><div class="row"><h2>Tiempo medio de respuesta</h2><small>Verde · servicio &nbsp; Rojo · caída observada &nbsp; Gris · sin muestra</small></div>
+<div id="chart" aria-label="Latencia por intervalo"></div><div class="row"><small id="start"></small><small id="end"></small></div>
+<p id="detail" aria-live="polite">Selecciona una barra para consultar su intervalo.</p></section>
+<section><h2>Cambios de estado</h2><table><thead><tr><th>Fecha local</th><th>Estado observado</th></tr></thead><tbody id="history"></tbody></table>
+<p id="note">Se excluyen pausas e intervalos sin observación.</p></section>
+</main>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+const madrid=new Intl.DateTimeFormat("es-ES",{timeZone:"Europe/Madrid",dateStyle:"short",timeStyle:"short"});
+const dia=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Madrid"});
+const numero=n=>Number.isFinite(n)&&n>=0?n:0;
+const etiquetas={ok:"Operativo",arriba:"Operativo",abajo:"Caído",caida:"Caído",pausa:"En pausa",apagado:"Apagado",confirmando:"Confirmando fallo",desconocido:"Sin confirmar"};
+let data,periodo=30;
+function crear(p,t,s){const x=document.createElement(t);x.textContent=s;p.append(x);return x}
+function render(){
+  if(!data)return;
+  const fecha=new Date(data.ultima_muestra),fechaDia=dia.format(fecha),porHora=periodo===1;
+  const n=porHora?24:periodo, hora=Math.floor(+fecha/3600000);
+  const filas=Array.from({length:n},(_,i)=>{
+    const atraso=n-1-i;
+    if(porHora){
+      const k=hora-atraso, v=data.prevencion?.horas?.[k]||[];
+      return [madrid.format(k*3600000),...Array.from({length:4},(_,j)=>numero(v[j]))];
+    }
+    const k=new Date(Date.parse(fechaDia+"T12:00Z")-atraso*86400000).toISOString().slice(0,10);
+    const v=data.dias[k]||{};
+    return [k,...[v.ok,v.caida,v.ms,v.muestras].map(numero)];
+  });
+  const suma=j=>filas.reduce((s,v)=>s+v[j],0);
+  const ok=suma(1),caida=suma(2),tiempo=ok+caida;
+  el("status").textContent=Date.now()-fecha>1500000?"Datos antiguos · estado actual desconocido":etiquetas[data.categoria]||"Sin confirmar";
+  el("last").textContent="Última muestra · "+madrid.format(fecha)+" Madrid";
+  el("cards").replaceChildren();
+  for(const [k,v] of [["Disponibilidad",tiempo?(100*ok/tiempo).toFixed(2)+" %":"Sin datos"],["Caída observada",tiempo?(caida/60).toFixed(1)+" min":"Sin datos"],["Latencia media",suma(4)?Math.round(suma(3)/suma(4))+" ms":"Sin datos"],["Tiempo medido",(tiempo/3600).toFixed(1)+" h"]]){
+    const a=crear(el("cards"),"article","");crear(a,"small",k);crear(a,"strong",v);
+  }
+  el("chart").replaceChildren();
+  const max=Math.max(1,...filas.map(v=>v[3]/(v[4]||1)));
+  for(const [nombre,bien,mal,ms,total] of filas){
+    const b=crear(el("chart"),"button","");
+    const texto=nombre+" · "+(total?Math.round(ms/total)+" ms":"Sin latencia")+" · "+(bien+mal?(mal/60).toFixed(1)+" min de caída":"Sin tiempo observado");
+    b.style.setProperty("--height",Math.max(4,100*ms/(total||1)/max)+"%");
+    b.style.setProperty("--color",mal?"#cb5236":total?"#13836b":"#b9cbcf");
+    b.title=texto;b.setAttribute("aria-label",texto);
+    b.onfocus=b.onclick=b.onmouseenter=()=>el("detail").textContent=texto;
+  }
+  el("start").textContent=filas[0][0];el("end").textContent=filas.at(-1)[0];
+  el("detail").textContent="Selecciona una barra para consultar su intervalo.";
+  el("history").replaceChildren();
+  for(const [t,s] of data.historial.slice(-20).reverse()){
+    const instante=new Date(t);
+    if(instante>fecha || (porHora?Math.floor(+instante/3600000)<hora-23:dia.format(instante)<filas[0][0]))continue;
+    const tr=crear(el("history"),"tr","");crear(tr,"td",madrid.format(instante));crear(tr,"td",etiquetas[s]||"Desconocido");
+  }
+  el("note").textContent="Últimos 20 cambios disponibles. Se excluyen pausas y huecos. "+(porHora?"24 franjas horarias, incluida la actual.":"Días de Madrid, incluido el día de la última muestra.");
+}
+function cargar(d){
+  if(!d.dias||!Array.isArray(d.historial)||!Number.isFinite(Date.parse(d.ultima_muestra)))throw Error();
+  data=d;render();el("msg").textContent="Datos de la última muestra disponible. El panel no se actualiza en segundo plano.";
+}
+for(const b of document.querySelectorAll("[data-n]"))b.onclick=()=>{
+  periodo=Number(b.dataset.n);
+  for(const x of document.querySelectorAll("[data-n]"))x.setAttribute("aria-pressed",x===b);
+  render();
+};
+function fallo(){el("msg").textContent="No se pudo cargar el estado. Comprueba que el monitor haya generado muestras compatibles."}
+el("file").onchange=async e=>{try{cargar(JSON.parse(await e.target.files[0].text()))}catch{fallo()}};
+el("sync").onclick=async()=>{try{
+  const r=await fetch("https://raw.githubusercontent.com/edulabrador/bot-sync-monitor/estado/estado.json",{cache:"no-store",credentials:"omit"});
+  if(!r.ok)throw Error();cargar(await r.json());
+}catch{fallo()}};
+</script>
+</html>

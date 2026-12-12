@@ -932,7 +932,7 @@ class TestFiabilidad(Base):
         self.assertEqual(m.comprobar(entorno(), abrir, intentos=1)["causa"], "sin_worker")
 
     def test_panel_privado_y_degradacion(self):
-        e = Escenario(self, DEGRADADO_MS="2500")
+        e = Escenario(self, DEGRADADO_MS="2500", COLA_AVISO="100000")
         panel = Path(e.ruta).with_name("PANEL.md")
         e.entorno["PANEL_RUTA"] = str(panel)
         with mock.patch.object(m, "comprobar", return_value=dict(ok(), ms=2900, cola_pendiente=98765)):
@@ -992,7 +992,7 @@ class TestFiabilidad(Base):
         self.assertEqual(e.estado["dias"]["2026-10-20"]["ok"], 120)
         self.assertEqual(e.estado["dias"]["2026-10-21"]["ok"], 180)
         e.correr(T0 + timedelta(days=100))
-        self.assertEqual(len(e.estado["dias"]), 31)
+        self.assertEqual(len(e.estado["dias"]), 93)
 
 
 if __name__ == "__main__":
