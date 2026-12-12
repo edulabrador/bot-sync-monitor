@@ -32,7 +32,12 @@ def consultar(repo, ahora, abrir, limite=25):
 
 def revisar(repo, ruta, entorno, ahora, abrir, smtp=None):
     estado, minutos = consultar(repo, ahora, abrir)
-    anterior = json.loads(ruta.read_text("utf8")) if ruta.exists() else {}
+    anterior = {}
+    if ruta.exists():
+        anterior = json.loads(ruta.read_text("utf8"))
+        if (not isinstance(anterior, dict) or set(anterior) != {"aviso", "fallos"}
+                or anterior["aviso"] not in ("", "desconocido", "parado", "ok") or type(anterior["fallos"]) is not int):
+            raise ValueError("El archivo no pertenece al vigilante")
     fallos = anterior.get("fallos", 0) + 1 if estado == "desconocido" else 0
     aviso = anterior.get("aviso", "")
     if estado != aviso and (not fallos or fallos >= 3):

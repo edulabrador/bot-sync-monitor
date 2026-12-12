@@ -60,6 +60,13 @@ class Prevencion(Base):
         self.assertIn("fuera de lo habitual", e.asuntos()[0])
         self.assertIn("Recuperación", e.asuntos()[1])
 
+    def test_no_duplica_degradacion_y_anomalia(self):
+        e = Escenario(self)
+        for i, ms in enumerate([200]*20 + [3200]*4):
+            with mock.patch.object(m, "comprobar", return_value=dict(ok(), ms=ms)):
+                e.correr(T0 + i * MIN)
+        self.assertEqual(len(e.asuntos()), 1)
+
     def test_vencimientos(self):
         e = Escenario(self, VENCIMIENTOS='{"Credencial privada":"2026-11-19"}')
         for d in (0, 1, 15, 20, 23, 29, 30, 31):
@@ -162,6 +169,14 @@ class Prevencion(Base):
         self.assertEqual(len(e.asuntos()), 2)
         self.assertIn("25 minutos", e.asuntos()[0])
         self.assertIn("vuelve", e.asuntos()[1])
+
+    def test_vigilante_no_pisa_estado_principal(self):
+        e = Escenario(self)
+        e.correr(T0)
+        original = e.archivo
+        with self.assertRaises(ValueError):
+            vigia.revisar("u/r", Path(e.ruta), e.entorno, T0, mock.Mock(side_effect=TimeoutError), e.buzon)
+        self.assertEqual(e.archivo, original)
 
     def test_vigilante_tolera_corte(self):
         e = Escenario(self)

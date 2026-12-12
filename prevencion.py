@@ -86,7 +86,7 @@ def vencimientos(p, fechas, hoy, informar):
     p["vencimientos"] = pendientes
 
 
-def diagnosticar(p, resultado, ahora, intervalo, campana, informar, umbrales):
+def diagnosticar(p, resultado, ahora, intervalo, campana, informar, umbrales, grave=3000):
     def cambio(clave, valor, titulo, filas, accion):
         previo = p["alertas"].get(clave)
         if valor == previo:
@@ -137,7 +137,8 @@ def diagnosticar(p, resultado, ahora, intervalo, campana, informar, umbrales):
         p95 = quantiles(serie, n=20, method="inclusive")[-1]
         limite = max(500, habitual * 3, 1.5 * p95)
         p["anomalias"] = p["anomalias"] + 1 if ms >= limite else 0
-        if p["anomalias"] == 0 or p["anomalias"] >= 3:
+        # Si también cruza el umbral fijo, el aviso de degradación tiene prioridad.
+        if p["anomalias"] == 0 or (p["anomalias"] >= 3 and ms < grave):
             cambio("anomalia", "aviso" if p["anomalias"] else None, "Latencia fuera de lo habitual",
                    [("Última", f"{ms} ms"), ("Mediana", f"{habitual:.0f} ms"), ("Percentil 95", f"{p95:.0f} ms")],
                    "Comprueba el túnel y compara los tiempos de respuesta.")

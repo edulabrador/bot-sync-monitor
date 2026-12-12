@@ -917,11 +917,11 @@ def telemetria(e, anterior, resultado, ahora, entorno, smtp, previa, eventos):
         codigo = 1
     umbrales = (_entero(entorno.get("COLA_AVISO"), 5 if campana else 10, 1, 100000),
                 _entero(entorno.get("ESPERA_COLA"), 180 if campana else 300, 30, 86400))
-    prevencion.diagnosticar(p, resultado, ahora, intervalo, campana, informar, umbrales)
-    prevencion.informes(p, e["dias"], local, campana, entorno.get("INFORME_MENSUAL") == "1", informar)
     ms = (resultado or {}).get("ms")
     lento = _entero(entorno.get("LENTO_MS"), 1000, 1, 9999)
     grave = _entero(entorno.get("DEGRADADO_MS"), 3000, lento + 1, 10000)
+    prevencion.diagnosticar(p, resultado, ahora, intervalo, campana, informar, umbrales, grave)
+    prevencion.informes(p, e["dias"], local, campana, entorno.get("INFORME_MENSUAL") == "1", informar)
     nivel = "sin muestra" if ms is None else "degradada" if ms >= grave else "lenta" if ms >= lento else "normal"
     if ms is None or ms < grave:
         e["lentos"] = e["aviso_lento"] = 0
